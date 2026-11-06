@@ -1,0 +1,8 @@
+# Add these lines to ms0:/SEPLUGINS/PLUGINS.TXT (ef0:/SEPLUGINS/ on PSP Go).
+# Format: <runlevel>, <path>, <on|off>
+#   game = PSP ISOs, UMDs, PSN titles and homebrew
+#   pops = PlayStation 1 titles
+# Do not add a "vsh" line: Remapper never remaps the XMB.
+
+game, ms0:/SEPLUGINS/remapper.prx, on
+pops, ms0:/SEPLUGINS/remapper.prx, on
