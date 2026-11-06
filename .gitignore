@@ -1,0 +1,11 @@
+*.o
+*.elf
+*.prx
+*.a
+*.sfo
+*.pbp
+.idea/**/workspace.xml
+dist/
+tests/test_remap
+tests/test_remap.exe
+*.tmp
