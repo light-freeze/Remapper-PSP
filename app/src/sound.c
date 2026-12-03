@@ -60,7 +60,7 @@ static int sound_thread(SceSize args, void *argp);
 
 /* ---- log --------------------------------------------------------------- */
 
-static void logf_(const char *fmt, ...)
+void app_log(const char *fmt, ...)
 {
     if (!g_log_path[0]) return;
     char buf[256];
@@ -206,12 +206,12 @@ static void normalize(void)
         Clip *c = &g_pool[k];
         int loud = loudness(c);
         if (!loud) {
-            logf_("sound: '%s' is silent", c->name);
+            app_log("sound: '%s' is silent", c->name);
             continue;
         }
         int gain = TARGET_RMS * trim_pct(c->name) / 100 * 256 / loud;   /* 8-bit fraction */
         if (gain > GAIN_CAP) gain = GAIN_CAP;
-        logf_("sound: '%s' loudness %d, gain %d.%02d", c->name, loud, gain / 256, gain % 256 * 100 / 256);
+        app_log("sound: '%s' loudness %d, gain %d.%02d", c->name, loud, gain / 256, gain % 256 * 100 / 256);
         for (int i = 0; i < c->len; i++)
             c->pcm[i] = (short)soft_limit(c->pcm[i] * gain / 256);
     }
@@ -237,10 +237,10 @@ static int assign_slots(void)
             for (int j = 0; g_keys[s][j]; j++)
                 if (strstr(g_pool[k].name, g_keys[s][j])) { g_slot[s] = k; break; }
         if (g_slot[s] >= 0) {
-            logf_("sound: %s = '%s'", g_labels[s], g_pool[g_slot[s]].name);
+            app_log("sound: %s = '%s'", g_labels[s], g_pool[g_slot[s]].name);
             n++;
         } else {
-            logf_("sound: %s not found", g_labels[s]);
+            app_log("sound: %s not found", g_labels[s]);
         }
     }
     return n;
@@ -263,14 +263,14 @@ static unsigned char *load_tree(SceUID fd, const unsigned char *hdr, unsigned fi
         return t;
     }
     if (compr != 1) {
-        logf_("sound: tree uses compression %u (only zlib is supported)", compr);
+        app_log("sound: tree uses compression %u (only zlib is supported)", compr);
         return NULL;
     }
     unsigned char ci[12];
     if (read_at(fd, RCO_HDR_SIZE, ci, sizeof(ci)) < 0) return NULL;
     unsigned packed = le32(ci), unpacked = le32(ci + 4);
     if (!packed || !unpacked || packed > TREE_MAX || unpacked > TREE_MAX || RCO_HDR_SIZE + 12 + packed > file_size) {
-        logf_("sound: bad tree sizes packed=%u unpacked=%u", packed, unpacked);
+        app_log("sound: bad tree sizes packed=%u unpacked=%u", packed, unpacked);
         return NULL;
     }
     unsigned char *p = malloc(packed), *t = malloc(unpacked);
@@ -279,7 +279,7 @@ static unsigned char *load_tree(SceUID fd, const unsigned char *hdr, unsigned fi
     int zr = uncompress(t, &out_len, p, packed);
     free(p);
     if (zr != Z_OK && !(zr == Z_DATA_ERROR && out_len > 0)) {
-        logf_("sound: tree inflate failed (%d)", zr);
+        app_log("sound: tree inflate failed (%d)", zr);
         free(t);
         return NULL;
     }
@@ -307,7 +307,7 @@ static int scan_sound_data(SceUID fd, const unsigned char *hdr, unsigned file_si
 {
     unsigned start = le32(hdr + 136), len = le32(hdr + 140);
     if (!len || start + len > file_size || len > TREE_MAX) {
-        logf_("sound: no sound data to scan");
+        app_log("sound: no sound data to scan");
         return 0;
     }
     unsigned char *d = malloc(len);
@@ -321,12 +321,12 @@ static int scan_sound_data(SceUID fd, const unsigned char *hdr, unsigned file_si
         char name[17];
         vag_name(d + off, name);
         clips++;
-        logf_("sound:  clip '%s' at +0x%X, %u bytes, %u Hz", name, off, size, be32(d + off + 16));
+        app_log("sound:  clip '%s' at +0x%X, %u bytes, %u Hz", name, off, size, be32(d + off + 16));
         if (pool_add(d + off, 48 + size, name) == 0) loaded++;
         off += (size / 16) * 16;                      /* skip the clip's data */
     }
     if (!clips)
-        logf_("sound: no VAG headers in the sound data (first bytes %02X %02X %02X %02X)",
+        app_log("sound: no VAG headers in the sound data (first bytes %02X %02X %02X %02X)",
               d[0], d[1], d[2], d[3]);
     free(d);
     return loaded;
@@ -342,7 +342,7 @@ int sound_init(const char *log_dir)
 
     SceUID fd = sceIoOpen(RCO_PATH, PSP_O_RDONLY, 0);
     if (fd < 0) {
-        logf_("sound: can't open %s (%08X); no sounds", RCO_PATH, (unsigned)fd);
+        app_log("sound: can't open %s (%08X); no sounds", RCO_PATH, (unsigned)fd);
         return 0;
     }
     unsigned file_size = (unsigned)sceIoLseek32(fd, 0, PSP_SEEK_END);
@@ -352,13 +352,13 @@ int sound_init(const char *log_dir)
     int loaded = 0;
 
     if (read_at(fd, 0, hdr, sizeof(hdr)) < 0 || le32(hdr) != RCO_SIG) {
-        logf_("sound: %s is not an RCO file", RCO_PATH);
+        app_log("sound: %s is not an RCO file", RCO_PATH);
         goto done;
     }
-    logf_("sound: RCO version 0x%X, compression 0x%X, %u bytes", le32(hdr + 4), le32(hdr + 12), file_size);
+    app_log("sound: RCO version 0x%X, compression 0x%X, %u bytes", le32(hdr + 4), le32(hdr + 12), file_size);
     tree = load_tree(fd, hdr, file_size, &tree_len);
     if (!tree) {
-        logf_("sound: no readable index; scanning the sound data instead");
+        app_log("sound: no readable index; scanning the sound data instead");
         loaded = scan_sound_data(fd, hdr, file_size);
         goto done;
     }
@@ -367,7 +367,7 @@ int sound_init(const char *log_dir)
     unsigned snd_data = le32(hdr + 136), snd_len = le32(hdr + 140);
 #define TREE_OK(off, len) ((off) >= RCO_HDR_SIZE && (off) - RCO_HDR_SIZE + (len) <= tree_len)
     if (!TREE_OK(labels, labels_len) || snd_data + snd_len > file_size) {
-        logf_("sound: labels or sound data out of range");
+        app_log("sound: labels or sound data out of range");
         goto done;
     }
 
@@ -380,12 +380,12 @@ int sound_init(const char *log_dir)
             table = t;
     }
     if (!table) {
-        logf_("sound: no sound table");
+        app_log("sound: no sound table");
         goto done;
     }
     const unsigned char *te = tree + (table - RCO_HDR_SIZE);
     unsigned count = le32(te + 16);
-    logf_("sound: %u sounds", count);
+    app_log("sound: %u sounds", count);
 
     unsigned e = table + RCO_ENTRY;
     for (unsigned i = 0; i < count && i < 256 && TREE_OK(e, RCO_ENTRY + 12 + 16); i++) {
@@ -403,16 +403,16 @@ int sound_init(const char *log_dir)
         unsigned fmt = le16(se), ch = le16(se + 2), total = le32(se + 4), off = le32(se + 8);
         unsigned c0_len = le32(se + 12), c0_off = le32(se + 16);
         if (ch == 0 || !c0_len) { c0_len = total; c0_off = off; }
-        logf_("sound:  %-24s format %u, %u ch, %u bytes at +0x%X", nm, fmt, ch, c0_len, c0_off);
+        app_log("sound:  %-24s format %u, %u ch, %u bytes at +0x%X", nm, fmt, ch, c0_len, c0_off);
 
         if (fmt != 1 || c0_len > CLIP_MAX || c0_off + c0_len > snd_len) {
-            logf_("sound:   can't use it");
+            app_log("sound:   can't use it");
         } else {
             unsigned char *buf = malloc(c0_len);
             if (buf && read_at(fd, snd_data + c0_off, buf, c0_len) == 0 && pool_add(buf, c0_len, nm) == 0)
                 loaded++;
             else
-                logf_("sound:   decode failed");
+                app_log("sound:   decode failed");
             free(buf);
         }
         e = next ? e + next : e + RCO_ENTRY + 12 + 16;
@@ -424,13 +424,13 @@ done:
     sceIoClose(fd);
     normalize();
     int named = assign_slots();
-    logf_("sound: %d clips, %d of %d navigation sounds found", loaded, named, SND_COUNT);
+    app_log("sound: %d clips, %d of %d navigation sounds found", loaded, named, SND_COUNT);
     if (!loaded) return 0;
 
     g_sema = sceKernelCreateSema("RemapperSnd", 0, 0, 1, NULL);
     g_thread = sceKernelCreateThread("RemapperSound", sound_thread, 0x12, 0x2000, PSP_THREAD_ATTR_USER, NULL);
     if (g_sema < 0 || g_thread < 0 || sceKernelStartThread(g_thread, 0, NULL) < 0) {
-        logf_("sound: can't start the audio thread");
+        app_log("sound: can't start the audio thread");
         return 0;
     }
     return named;

@@ -17,4 +17,7 @@ int  sound_init(const char *log_dir);
 void sound_play(Sound s);
 void sound_shutdown(void);
 
+/* Append a line to <log_dir>app_log.txt (opened by sound_init; no-op before that). */
+void app_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 #endif

@@ -14,7 +14,8 @@ OBJS = \
 	src/sound.o \
 	src/store.o \
 	src/ui.o \
-	src/common_remap.o
+	src/common_remap.o \
+	stubs/user_stubs.o
 
 INCDIR   = ../common
 CFLAGS   = -O2 -G0 -Wall -Wextra -Wno-unused-parameter -std=gnu99
@@ -23,7 +24,7 @@ ASFLAGS  = $(CFLAGS)
 
 LIBDIR  =
 LDFLAGS =
-LIBS    = -lintrafont -lpspgu -lpspgum -lz -llz4 -lpsputility -lpspaudio -lpsprtc -lpsppower -lm
+LIBS    = -lintrafont -lpspgu -lpspgum -lz -llz4 -lpsputility -lpspaudio -lpsprtc -lpsppower -lpspumd -lm
 
 EXTRA_TARGETS   = EBOOT.PBP
 PSP_EBOOT_TITLE = Remapper

@@ -199,6 +199,16 @@ static void draw_row_bg(int i, int selected)
 
 static int row_text_y(int i) { return LIST_Y + i * ROW_H + 14; }
 
+/* Filled "UMD" tag for the disc in the drive, in place of the type label.
+ * Amber with dark text so it stands out on plain and selected rows alike. */
+static void draw_umd_tag(int x, int i)
+{
+    const char *s = "UMD";
+    int w = gfx_text_width(s, SMALL_SZ) + 8;
+    gfx_rect(x - 4, LIST_Y + i * ROW_H + 4, w, ROW_H - 7, COL_ACCENT);
+    gfx_text(x, row_text_y(i), s, COL_BG, SMALL_SZ, ALIGN_LEFT);
+}
+
 /* Footer hints from x = 4; if they'd run past the right edge, the gaps
  * between hint groups shrink (down to 6 px) until they fit. */
 static void draw_footer(const char *hints)
@@ -236,7 +246,8 @@ static void draw_header(const char *subtitle)
 
     if (S.mode != MODE_EDIT && S.mode != MODE_UNSAVED) {
         char count[32];
-        snprintf(count, sizeof(count), "%d game%s", S.titles.count, S.titles.count == 1 ? "" : "s");
+        int n = S.titles.count - (S.titles.count && S.titles.items[0].pending);
+        snprintf(count, sizeof(count), "%d game%s", n, n == 1 ? "" : "s");
         gfx_text(SCREEN_W - 10, 19, count, COL_DIM, SMALL_SZ, ALIGN_RIGHT);
     }
 
@@ -729,8 +740,12 @@ static void titles_draw(void)
         int sel = idx == S.sel;
         draw_row_bg(i, sel);
         int y = row_text_y(i);
-        gfx_text_clip(12, y, t->name, COL_TEXT, TEXT_SZ, 250);
-        gfx_text(270, y, title_type_name(t->type), sel ? COL_TEXT : COL_DIM, SMALL_SZ, ALIGN_LEFT);
+        gfx_text_clip(12, y, t->name, t->pending ? COL_DIM : COL_TEXT, TEXT_SZ, 250);
+        if (t->in_drive)
+            draw_umd_tag(270, i);
+        else
+            gfx_text(270, y, title_type_name(t->type), sel ? COL_TEXT : COL_DIM, SMALL_SZ, ALIGN_LEFT);
+        if (t->pending) continue;
         const char *active = store_get_assignment(&S.store, t->key);
         if (active)
             gfx_text_clip(332, y, active, COL_CHANGED, SMALL_SZ, SCREEN_W - 332 - 12);
@@ -749,7 +764,7 @@ static void titles_update(void)
         return;
     }
     list_move(&S.sel, &S.top, S.titles.count, p);
-    if (S.titles.count == 0 || !(p & S.in.accept)) return;
+    if (S.titles.count == 0 || !(p & S.in.accept) || cur_title()->pending) return;
     snd(SND_DECIDE);
 
     const Title *t = cur_title();
@@ -875,8 +890,32 @@ static void draw_pick_bg(void)
 
 /* ---- frame ------------------------------------------------------------- */
 
+/*
+ * The UMD row is filled in once the drive has been read. Item 0 changes, and if an
+ * ISO of the disc moved up, rows below it shift by one: keep the same game selected
+ * (cur_title() is also what the picker and editor work on). Runs before update()
+ * snapshots the selection, so the move doesn't play a cursor sound.
+ */
+static void umd_update(void)
+{
+    char key[RM_KEY_MAX] = "";
+    if (S.titles.count && !cur_title()->pending)
+        rm_strlcpy(key, cur_title()->key, sizeof(key));
+    if (!scan_umd_finish(&S.titles))
+        return;
+
+    S.sel = 0;
+    for (int i = 0; key[0] && i < S.titles.count; i++)
+        if (strcmp(S.titles.items[i].key, key) == 0) { S.sel = i; break; }
+    int max_top = S.titles.count - LIST_ROWS;
+    if (S.top > max_top) S.top = max_top > 0 ? max_top : 0;
+    list_move(&S.sel, &S.top, S.titles.count, 0);
+}
+
 static void update(void)
 {
+    umd_update();
+
     /* Anything the cursor or a slider moved, for the cursor sound. */
     const Mode mode = S.mode;
     const int before[] = { S.sel, S.pick_sel, S.edit_sel, S.unsaved_sel, S.edit.threshold, S.edit.chord_delay };
