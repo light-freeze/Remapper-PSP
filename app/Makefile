@@ -28,8 +28,8 @@ LIBS    = -lintrafont -lpspgu -lpspgum -lz -llz4 -lpsputility -lpspaudio -lpsprt
 
 EXTRA_TARGETS   = EBOOT.PBP
 PSP_EBOOT_TITLE = Remapper
-# 144x80 PNG, kept with its design source in ../../assets (outside this repo).
-PSP_EBOOT_ICON  = ../../assets/ICON0.png
+# 144x80 PNG. Its design source (icon0.afdesign) is kept outside this repo.
+PSP_EBOOT_ICON  = ICON0.png
 
 PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak
