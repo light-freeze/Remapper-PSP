@@ -16,7 +16,7 @@ Remapper has two parts:
 - **`remapper.prx`** is a kernel plugin with no on-screen interface. When a game starts, it checks whether that
   game has a remapping in use and, if so, applies it.
 - **The Remapper app** is a homebrew app where you choose a game and set up its remappings. This application
-  controls the settings of remapper.prx
+  controls the settings of remapper.prx.
 
 ## Features
 
