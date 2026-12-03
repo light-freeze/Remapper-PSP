@@ -2,8 +2,8 @@
 #define APP_ARK_USER_H
 
 /*
- * ARK-4 user-mode imports the app needs. pspsdk doesn't provide them.
- * Stubs are in ../stubs/user_stubs.S.
+ * ARK user-mode imports the app needs (ARK-4 and ARK-5 export them under the same
+ * NIDs). pspsdk doesn't provide them. Stubs are in ../stubs/user_stubs.S.
  */
 
 /*
@@ -11,6 +11,10 @@
  * ../reference/ARK-4/common/include/systemctrl_se.h (binary compatible with PRO's).
  * sctrlSEGetConfigEx copies it only if `size` matches ARK's sizeof exactly;
  * otherwise it copies nothing, so zero the struct first.
+ *
+ * ARK-5's struct (SEConfigARK in ../reference/psp-cfw-sdk/include/systemctrl_se.h)
+ * is a different, still-changing layout (44 bytes as of Dec 2026, fields inserted
+ * before noumd), so it is deliberately not mirrored: on ARK-5 nothing is copied.
  */
 typedef struct {
     unsigned int   magic;
@@ -47,7 +51,8 @@ typedef struct {
 /* ARK's sizeof(SEConfig): 4 + 2 + 2 + 26 bytes, padded to 4. */
 _Static_assert(sizeof(ArkSEConfig) == 36, "ArkSEConfig must match ARK-4's SEConfig");
 
-/* SystemCtrlForUser 0x8E426F09. Returns a kernel pointer: don't dereference it. */
-void *sctrlSEGetConfigEx(ArkSEConfig *config, int size);
+/* SystemCtrlForUser 0x8E426F09. The return value differs (ARK-4: a kernel pointer,
+ * ARK-5: 0) and means nothing to us: check the copied magic instead. */
+int sctrlSEGetConfigEx(ArkSEConfig *config, int size);
 
 #endif

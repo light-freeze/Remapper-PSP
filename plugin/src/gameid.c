@@ -8,7 +8,7 @@
 
 Runlevel runlevel_get(void)
 {
-    /* Same apitype classification ARK-4 uses for PLUGINS.TXT runlevels
+    /* Same apitype classification ARK-4 and ARK-5 use for PLUGINS.TXT runlevels
      * (reference/ARK-4/core/systemctrl/src/plugin.c). */
     int apitype = sceKernelInitApitype();
 
