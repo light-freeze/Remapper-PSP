@@ -197,17 +197,22 @@ static void scan_game_dir(TitleList *l, const char *dir, int depth, const char *
 
 /* ---- UMD drive ----------------------------------------------------------- */
 
-/* "Disable UMD Drive" in ARK-4's settings, as it applies to homebrew right now. */
+/*
+ * "Disable UMD Drive" in ARK's settings, as it applies to homebrew right now.
+ * Readable on ARK-4 only. On ARK-5 (different struct size) nothing is copied and
+ * this returns 0: there, sceUmdCheckMedium is the guard. Both ARKs disable the
+ * drive the same way (Compat/PSP syspatch.c disableUMD): CheckMedium is patched
+ * to report no disc and the drive is cut off at the GPIO, so it's never activated.
+ */
 static int umd_disabled_by_ark(void)
 {
     ArkSEConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    /* Copies nothing (cfg stays zeroed) if ARK's struct size differs, or isn't
-     * there at all: then sceUmdCheckMedium is the only guard, and ARK patches
-     * that to report "no disc" when it disables the drive. */
     sctrlSEGetConfigEx(&cfg, sizeof(cfg));
-    if (!cfg.magic)
-        app_log("umd: ARK config not available");
+    if (!cfg.magic) {
+        app_log("umd: ARK settings not readable (ARK-5?), relying on sceUmdCheckMedium");
+        return 0;
+    }
     return cfg.noumd != 0;
 }
 
