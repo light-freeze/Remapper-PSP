@@ -12,7 +12,9 @@
 #include "sound.h"
 
 #define MAX_DEPTH 3
-#define UMD_READY_TIMEOUT_US (8 * 1000 * 1000)
+#define UMD_READY_TIMEOUT_US (30 * 1000 * 1000)   /* give up on a disc that never spins up */
+#define UMD_WAIT_STEP_US     (1000 * 1000)
+#define SCE_KERNEL_ERROR_WAIT_TIMEOUT 0x800201A8u
 
 const char *title_type_name(TitleType t)
 {
@@ -251,25 +253,6 @@ static int umd_sfo(SfoInfo *sfo)
     return ok;
 }
 
-/*
- * Is there a disc worth reading? Quick, never spins the drive: false if ARK has
- * the drive disabled or sceUmdCheckMedium reports no disc (always the case on a
- * PSP Go, where it reports none or isn't linked at all).
- */
-static int umd_has_disc(void)
-{
-    if (umd_disabled_by_ark()) {
-        app_log("umd: drive disabled in ARK settings, not touched");
-        return 0;
-    }
-    int medium = sceUmdCheckMedium();
-    if (medium <= 0) {
-        app_log("umd: no disc (%08X)", (unsigned)medium);
-        return 0;
-    }
-    return 1;
-}
-
 /* Spin up the drive and read the game on it. Slow (seconds): runs on its own thread. */
 static int read_umd(Title *out)
 {
@@ -278,11 +261,28 @@ static int read_umd(Title *out)
         app_log("umd: activate failed (%08X)", (unsigned)r);
         return -1;
     }
-    r = sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, UMD_READY_TIMEOUT_US);
-    if (r < 0) {
-        app_log("umd: not ready (%08X)", (unsigned)r);
-        return -1;
+    /* Spin-up time varies: 8 s was once too short right after a reinsertion. Wait in
+     * steps, so an ejection ends the wait early. */
+    unsigned int start = sceKernelGetSystemTimeLow();
+    for (;;) {
+        r = sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, UMD_WAIT_STEP_US);
+        if (r >= 0)
+            break;
+        unsigned int ms = (sceKernelGetSystemTimeLow() - start) / 1000;
+        if ((unsigned)r != SCE_KERNEL_ERROR_WAIT_TIMEOUT) {
+            app_log("umd: not ready (%08X) after %u ms", (unsigned)r, ms);
+            return -1;
+        }
+        if (sceUmdCheckMedium() <= 0) {
+            app_log("umd: ejected while spinning up");
+            return -1;
+        }
+        if (ms >= UMD_READY_TIMEOUT_US / 1000) {
+            app_log("umd: not ready after %u ms", ms);
+            return -1;
+        }
     }
+    app_log("umd: ready after %u ms", (sceKernelGetSystemTimeLow() - start) / 1000);
 
     char id[16];
     SfoInfo sfo;
@@ -313,13 +313,26 @@ static int read_umd(Title *out)
 
 /*
  * The reader thread fills only g_umd.result/ok, then sets done. The list itself
- * is touched only by the main thread, in scan_umd_finish, so it needs no lock.
+ * is touched only by the main thread, in scan_umd_update, so it needs no lock.
  */
 static struct {
     volatile int done;
     int          ok;
     Title        result;
 } g_umd;
+
+/* Main-thread state of the drive, kept between scan_umd_update calls. */
+static struct {
+    int          allowed;   /* ARK hasn't disabled the drive */
+    int          seen;      /* the disc now in the drive was handled (read, or being read) */
+    int          busy;      /* the reader thread is running */
+    int          discard;   /* ...but its disc was ejected: ignore the result */
+    int          active;    /* disc0: was activated by us */
+    int          eject_pending; /* ejected while its row was open: handle once closed */
+    unsigned int last_poll;
+} g_drive;
+
+#define UMD_POLL_US 500000
 
 #define BARRIER() __asm__ volatile("" ::: "memory")
 
@@ -350,6 +363,8 @@ static void start_umd_read(TitleList *l)
     add_umd_placeholder(l);
     if (l->count == 0 || !l->items[0].pending)
         return;
+    g_drive.busy = 1;
+    g_drive.active = 1;
     /* Lower priority than the UI (0x20), so drawing never waits on it. */
     SceUID th = sceKernelCreateThread("RemapperUmd", umd_thread, 0x30, 0x4000, PSP_THREAD_ATTR_USER, NULL);
     if (th < 0 || sceKernelStartThread(th, 0, NULL) < 0) {
@@ -360,16 +375,23 @@ static void start_umd_read(TitleList *l)
     }
 }
 
-int scan_umd_finish(TitleList *l)
+static int cmp_title(const void *a, const void *b)
 {
-    if (l->count == 0 || !l->items[0].pending || !g_umd.done)
-        return 0;
-    BARRIER();
+    return strcasecmp(((const Title *)a)->name, ((const Title *)b)->name);
+}
 
+static void remove_row0(TitleList *l)
+{
+    memmove(&l->items[0], &l->items[1], (l->count - 1) * sizeof(Title));
+    l->count--;
+}
+
+/* The read finished: its game goes in row 0, or the placeholder goes away. */
+static void merge_umd(TitleList *l)
+{
     if (!g_umd.ok) {
-        memmove(&l->items[0], &l->items[1], (l->count - 1) * sizeof(Title));
-        l->count--;
-        return 1;
+        remove_row0(l);
+        return;
     }
     /* An ISO of the same disc has the same key, so the plugin can't tell them
      * apart: that row takes the UMD's place instead of a second one appearing. */
@@ -385,12 +407,82 @@ int scan_umd_finish(TitleList *l)
     } else {
         l->items[0] = g_umd.result;
     }
-    return 1;
 }
 
-static int cmp_title(const void *a, const void *b)
+/* The disc was ejected: drop its row 0, or send an ISO of it back to its sorted place. */
+static void unpin_umd(TitleList *l)
 {
-    return strcasecmp(((const Title *)a)->name, ((const Title *)b)->name);
+    Title *t = &l->items[0];
+    if (t->pending || strcmp(t->path, "disc0:") == 0) {
+        remove_row0(l);
+        return;
+    }
+    Title iso = *t;
+    iso.in_drive = 0;
+    int pos = 1;                                    /* rows 1.. are sorted */
+    while (pos < l->count && cmp_title(&l->items[pos], &iso) <= 0)
+        pos++;
+    memmove(&l->items[0], &l->items[1], (pos - 1) * sizeof(Title));
+    l->items[pos - 1] = iso;
+}
+
+static void umd_deactivate(void)
+{
+    if (!g_drive.active) return;
+    int r = sceUmdDeactivate(1, "disc0:");
+    if (r < 0) app_log("umd: deactivate failed (%08X)", (unsigned)r);
+    g_drive.active = 0;
+}
+
+int scan_umd_update(TitleList *l, int row0_open)
+{
+    int changed = 0;
+
+    if (g_drive.busy && g_umd.done) {
+        BARRIER();
+        g_drive.busy = 0;
+        if (g_drive.discard) {
+            g_drive.discard = 0;
+            umd_deactivate();
+        } else if (l->count && l->items[0].pending) {
+            merge_umd(l);
+            changed = 1;
+        }
+    }
+
+    if (!g_drive.allowed)
+        return changed;
+    unsigned int now = sceKernelGetSystemTimeLow();
+    if (now - g_drive.last_poll < UMD_POLL_US)
+        return changed;
+    g_drive.last_poll = now;
+
+    /* Only reports the drive's state: never spins it up. */
+    int present = sceUmdCheckMedium() > 0;
+    int pinned = l->count && l->items[0].in_drive;
+    if (g_drive.seen && (!present || g_drive.eject_pending)) {
+        /* Its picker or editor is open: removing the row would hand them another game.
+         * Remembered, in case another disc goes in before it's closed. */
+        if (pinned && row0_open) {
+            g_drive.eject_pending = 1;
+            return changed;
+        }
+        app_log("umd: disc ejected");
+        g_drive.eject_pending = 0;
+        g_drive.seen = 0;
+        if (g_drive.busy) g_drive.discard = 1;
+        else umd_deactivate();
+        if (pinned) {
+            unpin_umd(l);
+            changed = 1;
+        }
+    } else if (present && !g_drive.seen && !g_drive.busy) {
+        app_log("umd: disc inserted");
+        g_drive.seen = 1;
+        start_umd_read(l);
+        changed = 1;
+    }
+    return changed;
 }
 
 void scan_titles(TitleList *list, const char *self_dir, ScanProgress progress)
@@ -408,8 +500,22 @@ void scan_titles(TitleList *list, const char *self_dir, ScanProgress progress)
     if (list->count > 1)
         qsort(list->items, list->count, sizeof(Title), cmp_title);
 
-    if (umd_has_disc())
+    /* The drive is then watched by scan_umd_update; this first look shows the
+     * placeholder before the list is drawn. */
+    memset(&g_drive, 0, sizeof(g_drive));
+    g_drive.allowed = !umd_disabled_by_ark();
+    if (!g_drive.allowed) {
+        app_log("umd: drive disabled in ARK settings, not touched");
+        return;
+    }
+    if (sceUmdCheckMedium() > 0) {
+        app_log("umd: disc in the drive");
+        g_drive.seen = 1;
         start_umd_read(list);
+    } else {
+        app_log("umd: no disc");
+    }
+    g_drive.last_poll = sceKernelGetSystemTimeLow();
 }
 
 void scan_free(TitleList *list)
