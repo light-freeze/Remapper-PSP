@@ -1,13 +1,18 @@
 #include <pspiofilemgr.h>
+#include <pspthreadman.h>
+#include <pspumd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "ark_user.h"
 #include "iso.h"
 #include "scan.h"
 #include "sfo.h"
+#include "sound.h"
 
 #define MAX_DEPTH 3
+#define UMD_READY_TIMEOUT_US (8 * 1000 * 1000)
 
 const char *title_type_name(TitleType t)
 {
@@ -190,6 +195,194 @@ static void scan_game_dir(TitleList *l, const char *dir, int depth, const char *
     sceIoDclose(d);
 }
 
+/* ---- UMD drive ----------------------------------------------------------- */
+
+/* "Disable UMD Drive" in ARK-4's settings, as it applies to homebrew right now. */
+static int umd_disabled_by_ark(void)
+{
+    ArkSEConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    /* Copies nothing (cfg stays zeroed) if ARK's struct size differs, or isn't
+     * there at all: then sceUmdCheckMedium is the only guard, and ARK patches
+     * that to report "no disc" when it disables the drive. */
+    sctrlSEGetConfigEx(&cfg, sizeof(cfg));
+    if (!cfg.magic)
+        app_log("umd: ARK config not available");
+    return cfg.noumd != 0;
+}
+
+/* The disc ID the way ARK reads it for a UMD (core/systemctrl/src/gameinfo.c):
+ * "ULUS-10013" at the start of UMD_DATA.BIN, without the dash. */
+static int umd_data_id(char id[16])
+{
+    char raw[10];
+    SceUID fd = sceIoOpen("disc0:/UMD_DATA.BIN", PSP_O_RDONLY, 0);
+    if (fd < 0) return -1;
+    int n = sceIoRead(fd, raw, sizeof(raw));
+    sceIoClose(fd);
+    if (n != (int)sizeof(raw) || raw[4] != '-') return -1;
+    memcpy(id, raw, 4);
+    memcpy(id + 4, raw + 5, 5);
+    id[9] = '\0';
+    return rm_is_gameid(id) ? 0 : -1;
+}
+
+static int umd_sfo(SfoInfo *sfo)
+{
+    memset(sfo, 0, sizeof(*sfo));
+    SceUID fd = sceIoOpen("disc0:/PSP_GAME/PARAM.SFO", PSP_O_RDONLY, 0);
+    if (fd < 0) return -1;
+    int ok = -1;
+    int len = sceIoLseek32(fd, 0, PSP_SEEK_END);
+    if (len > 0 && len <= 64 * 1024 && sceIoLseek32(fd, 0, PSP_SEEK_SET) == 0) {
+        unsigned char *buf = malloc(len);
+        if (buf) {
+            if (sceIoRead(fd, buf, len) == len)
+                ok = sfo_parse(buf, len, sfo);
+            free(buf);
+        }
+    }
+    sceIoClose(fd);
+    return ok;
+}
+
+/*
+ * Is there a disc worth reading? Quick, never spins the drive: false if ARK has
+ * the drive disabled or sceUmdCheckMedium reports no disc (always the case on a
+ * PSP Go, where it reports none or isn't linked at all).
+ */
+static int umd_has_disc(void)
+{
+    if (umd_disabled_by_ark()) {
+        app_log("umd: drive disabled in ARK settings, not touched");
+        return 0;
+    }
+    int medium = sceUmdCheckMedium();
+    if (medium <= 0) {
+        app_log("umd: no disc (%08X)", (unsigned)medium);
+        return 0;
+    }
+    return 1;
+}
+
+/* Spin up the drive and read the game on it. Slow (seconds): runs on its own thread. */
+static int read_umd(Title *out)
+{
+    int r = sceUmdActivate(1, "disc0:");
+    if (r < 0) {
+        app_log("umd: activate failed (%08X)", (unsigned)r);
+        return -1;
+    }
+    r = sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, UMD_READY_TIMEOUT_US);
+    if (r < 0) {
+        app_log("umd: not ready (%08X)", (unsigned)r);
+        return -1;
+    }
+
+    char id[16];
+    SfoInfo sfo;
+    int have_sfo = umd_sfo(&sfo) == 0;
+    if (umd_data_id(id) < 0) {
+        if (!have_sfo || !rm_is_gameid(sfo.disc_id)) {
+            app_log("umd: no game ID (not a PSP game disc?)");
+            return -1;
+        }
+        memcpy(id, sfo.disc_id, 9);
+        id[9] = '\0';
+    }
+    if (have_sfo && sfo.category[0] && strcmp(sfo.category, "UG") != 0) {
+        app_log("umd: %s has category '%s', skipped", id, sfo.category);
+        return -1;
+    }
+
+    memset(out, 0, sizeof(*out));
+    rm_strlcpy(out->key, id, sizeof(out->key));
+    rm_key_normalize(out->key);
+    rm_strlcpy(out->path, "disc0:", sizeof(out->path));
+    rm_strlcpy(out->name, have_sfo && sfo.title[0] ? sfo.title : out->key, sizeof(out->name));
+    out->type = TITLE_PSP;
+    out->in_drive = 1;
+    app_log("umd: %s '%s'", out->key, out->name);
+    return 0;
+}
+
+/*
+ * The reader thread fills only g_umd.result/ok, then sets done. The list itself
+ * is touched only by the main thread, in scan_umd_finish, so it needs no lock.
+ */
+static struct {
+    volatile int done;
+    int          ok;
+    Title        result;
+} g_umd;
+
+#define BARRIER() __asm__ volatile("" ::: "memory")
+
+static int umd_thread(SceSize args, void *argp)
+{
+    g_umd.ok = read_umd(&g_umd.result) == 0;
+    BARRIER();
+    g_umd.done = 1;
+    return sceKernelExitDeleteThread(0);
+}
+
+/* Row 0 while the drive is read: tagged "UMD", can't be opened. */
+static void add_umd_placeholder(TitleList *l)
+{
+    if (!add(l)) return;
+    memmove(&l->items[1], &l->items[0], (l->count - 1) * sizeof(Title));
+    Title *t = &l->items[0];
+    memset(t, 0, sizeof(*t));
+    rm_strlcpy(t->name, "Reading the UMD...", sizeof(t->name));
+    t->type = TITLE_PSP;
+    t->in_drive = 1;
+    t->pending = 1;
+}
+
+static void start_umd_read(TitleList *l)
+{
+    memset(&g_umd, 0, sizeof(g_umd));
+    add_umd_placeholder(l);
+    if (l->count == 0 || !l->items[0].pending)
+        return;
+    /* Lower priority than the UI (0x20), so drawing never waits on it. */
+    SceUID th = sceKernelCreateThread("RemapperUmd", umd_thread, 0x30, 0x4000, PSP_THREAD_ATTR_USER, NULL);
+    if (th < 0 || sceKernelStartThread(th, 0, NULL) < 0) {
+        app_log("umd: can't start the reader thread (%08X), reading now", (unsigned)th);
+        if (th >= 0) sceKernelDeleteThread(th);
+        g_umd.ok = read_umd(&g_umd.result) == 0;
+        g_umd.done = 1;
+    }
+}
+
+int scan_umd_finish(TitleList *l)
+{
+    if (l->count == 0 || !l->items[0].pending || !g_umd.done)
+        return 0;
+    BARRIER();
+
+    if (!g_umd.ok) {
+        memmove(&l->items[0], &l->items[1], (l->count - 1) * sizeof(Title));
+        l->count--;
+        return 1;
+    }
+    /* An ISO of the same disc has the same key, so the plugin can't tell them
+     * apart: that row takes the UMD's place instead of a second one appearing. */
+    int i;
+    for (i = 1; i < l->count; i++)
+        if (strcasecmp(l->items[i].key, g_umd.result.key) == 0)
+            break;
+    if (i < l->count) {
+        l->items[0] = l->items[i];
+        l->items[0].in_drive = 1;
+        memmove(&l->items[i], &l->items[i + 1], (l->count - i - 1) * sizeof(Title));
+        l->count--;
+    } else {
+        l->items[0] = g_umd.result;
+    }
+    return 1;
+}
+
 static int cmp_title(const void *a, const void *b)
 {
     return strcasecmp(((const Title *)a)->name, ((const Title *)b)->name);
@@ -209,6 +402,9 @@ void scan_titles(TitleList *list, const char *self_dir, ScanProgress progress)
     }
     if (list->count > 1)
         qsort(list->items, list->count, sizeof(Title), cmp_title);
+
+    if (umd_has_disc())
+        start_umd_read(list);
 }
 
 void scan_free(TitleList *list)
