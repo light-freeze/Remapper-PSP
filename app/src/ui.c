@@ -891,22 +891,25 @@ static void draw_pick_bg(void)
 /* ---- frame ------------------------------------------------------------- */
 
 /*
- * The UMD row is filled in once the drive has been read. Item 0 changes, and if an
- * ISO of the disc moved up, rows below it shift by one: keep the same game selected
- * (cur_title() is also what the picker and editor work on). Runs before update()
- * snapshots the selection, so the move doesn't play a cursor sound.
+ * The UMD row comes and goes with the disc, and is filled in once the drive has been
+ * read; an ISO of the disc moves to the top and back. Rows shift: keep the same game
+ * selected (cur_title() is also what the picker and editor work on). If the selected
+ * row went away, the cursor stays where it was. Runs before update() snapshots the
+ * selection, so the move doesn't play a cursor sound.
  */
 static void umd_update(void)
 {
     char key[RM_KEY_MAX] = "";
     if (S.titles.count && !cur_title()->pending)
         rm_strlcpy(key, cur_title()->key, sizeof(key));
-    if (!scan_umd_finish(&S.titles))
+    if (!scan_umd_update(&S.titles, S.mode != MODE_LIST && S.sel == 0))
         return;
 
-    S.sel = 0;
+    int found = 0;
     for (int i = 0; key[0] && i < S.titles.count; i++)
-        if (strcmp(S.titles.items[i].key, key) == 0) { S.sel = i; break; }
+        if (strcmp(S.titles.items[i].key, key) == 0) { S.sel = i; found = 1; break; }
+    if (!found && S.sel >= S.titles.count)
+        S.sel = S.titles.count > 0 ? S.titles.count - 1 : 0;
     int max_top = S.titles.count - LIST_ROWS;
     if (S.top > max_top) S.top = max_top > 0 ? max_top : 0;
     list_move(&S.sel, &S.top, S.titles.count, 0);
