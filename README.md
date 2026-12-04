@@ -1,5 +1,9 @@
 # Remapper
 
+<p align="center">
+  <img src="docs/images/icon0_logo.png">
+</p>
+
 Per-game button remapping for the PSP, for consoles running the ARK-4 or ARK-5 custom firmware (ARK-5 is not yet
 tested on hardware) designed to be easy to use and configurable directly on the PSP.
 
@@ -10,6 +14,14 @@ need to edit config files by hand, do it all from the PSP.
 
 The plugin automatically applies the mapping when that game starts. It will never touch games without a remapping or
 inputs on the XMB.
+
+![](docs/images/remapper_002.png)
+
+![](docs/images/remapper_003.png)
+
+![](docs/images/remapper_004.png)
+
+![](docs/images/remapper_005.png)
 
 Remapper has two parts:
 
