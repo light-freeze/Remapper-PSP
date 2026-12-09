@@ -11,6 +11,7 @@
 #include "sound.h"
 #include "store.h"
 #include "ui.h"
+#include "version.h"
 
 /*
  * One screen: the list of games. Selecting a game opens a popup with that
@@ -242,7 +243,8 @@ static void draw_toast(void)
 static void draw_header(const char *subtitle)
 {
     gfx_rect(0, 0, SCREEN_W, HEADER_H, COL_BAR);
-    gfx_text(10, 19, "Remapper", COL_ACCENT, TITLE_SZ, ALIGN_LEFT);
+    int tw = gfx_text(10, 19, "Remapper", COL_ACCENT, TITLE_SZ, ALIGN_LEFT);
+    gfx_text(10 + tw + 6, 19, "v" REMAPPER_VERSION, COL_DIM, SMALL_SZ, ALIGN_LEFT);
 
     if (S.mode != MODE_EDIT && S.mode != MODE_UNSAVED) {
         char count[32];

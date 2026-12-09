@@ -38,4 +38,4 @@ src/common_remap.o: ../common/remap.c ../common/remap.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # Rebuild everything when a header changes (struct layouts are shared).
-$(OBJS): ../common/remap.h $(wildcard src/*.h include/*.h)
+$(OBJS): ../common/remap.h ../common/version.h $(wildcard src/*.h include/*.h)

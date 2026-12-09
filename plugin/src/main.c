@@ -17,10 +17,9 @@
 #include "hooks.h"
 #include "kfmt.h"
 #include "log.h"
+#include "version.h"
 
 PSP_MODULE_INFO("Remapper", PSP_MODULE_KERNEL, 0, 2);
-
-#define REMAPPER_VERSION "0.6.0"
 
 /* Logs hook call counts once the game is running, to confirm on hardware
  * which sceCtrl functions the title uses. */

@@ -1,5 +1,6 @@
 #include <pspkernel.h>
 #include <pspinit.h>
+#include <pspiofilemgr.h>
 #include <string.h>
 
 #include "ark.h"
@@ -45,37 +46,109 @@ static int init_param(const char *name, char *out, int size)
     return 0;
 }
 
+/* Raw bytes for the log: printable ASCII as is, anything else as \xNN. */
+static const char *show_raw(const void *data, int n, char *out, int size)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    const unsigned char *b = data;
+    int w = 0;
+    for (int i = 0; i < n && w + 5 <= size; i++) {
+        if (b[i] >= 0x20 && b[i] < 0x7F && b[i] != '\\') {
+            out[w++] = (char)b[i];
+        } else {
+            out[w++] = '\\';
+            out[w++] = 'x';
+            out[w++] = hex[b[i] >> 4];
+            out[w++] = hex[b[i] & 15];
+        }
+    }
+    out[w] = '\0';
+    return out;
+}
+
 /*
- * Kernel game-info block. ARK-4 fills offset 0x44 with the disc ID for UMD,
- * ISO and POPS titles before plugins start (core/systemctrl/src/gameinfo.c).
+ * Kernel game-info block. ARK fills offset 0x44 with the disc ID for ISO and
+ * POPS titles before plugins start (core/systemctrl/src/gameinfo.c).
  * Reading it needs no UMD access. SysMemForKernel_EF29061C == sceKernelGetGameInfo.
+ * Each ID source logs why it failed, so a user's log.txt shows what went wrong.
  */
 static int gameinfo_id(char out[RM_KEY_MAX])
 {
     void *(*get_game_info)(void) =
         (void *)sctrlHENFindFunction("sceSystemMemoryManager", "SysMemForKernel", 0xEF29061C);
-    if (!get_game_info)
+    if (!get_game_info) {
+        log_printf("ID from game info: function not found");
         return -1;
+    }
     unsigned char *info = get_game_info();
-    if (!info)
+    if (!info) {
+        log_printf("ID from game info: none");
         return -1;
+    }
     char id[RM_GAMEID_LEN + 1];
     memcpy(id, info + 0x44, RM_GAMEID_LEN);
     id[RM_GAMEID_LEN] = '\0';
-    if (!rm_is_gameid(id))
+    if (!rm_is_gameid(id)) {
+        char shown[RM_GAMEID_LEN * 4 + 1];
+        log_printf("ID from game info: invalid \"%s\"", show_raw(info + 0x44, RM_GAMEID_LEN, shown, sizeof(shown)));
         return -1;
+    }
     rm_strlcpy(out, id, RM_KEY_MAX);
     return 0;
 }
 
 static int sfo_id(char out[RM_KEY_MAX])
 {
-    char id[16];
-    if (init_param("DISC_ID", id, sizeof(id)) < 0 || !rm_is_gameid(id))
+    char buf[64];
+    u32 len = sizeof(buf);
+    memset(buf, 0, sizeof(buf));
+    int res = sctrlGetInitPARAM("DISC_ID", NULL, &len, buf);
+    if (res < 0) {
+        log_printf("ID from PARAM.SFO: error 0x%08X", res);
         return -1;
-    id[RM_GAMEID_LEN] = '\0';
-    rm_strlcpy(out, id, RM_KEY_MAX);
+    }
+    if (!rm_is_gameid(buf)) {
+        char shown[16 * 4 + 1];
+        int n = len < 16 ? (int)len : 16;
+        log_printf("ID from PARAM.SFO: invalid \"%s\"", show_raw(buf, n, shown, sizeof(shown)));
+        return -1;
+    }
+    buf[RM_GAMEID_LEN] = '\0';
+    rm_strlcpy(out, buf, RM_KEY_MAX);
     return 0;
+}
+
+/* "ULUS-10013" at the start of UMD_DATA.BIN, without the dash: how ARK reads a
+ * UMD's ID, and the same as app/src/scan.c. ISOs contain the file too. */
+static int umd_data_id(char out[RM_KEY_MAX])
+{
+    char raw[10];
+    SceUID fd = sceIoOpen("disc0:/UMD_DATA.BIN", PSP_O_RDONLY, 0);
+    if (fd < 0) {
+        log_printf("ID from UMD_DATA.BIN: open error 0x%08X", fd);
+        return -1;
+    }
+    int n = sceIoRead(fd, raw, sizeof(raw));
+    sceIoClose(fd);
+    if (n < 0) {
+        log_printf("ID from UMD_DATA.BIN: read error 0x%08X", n);
+        return -1;
+    }
+
+    char id[RM_GAMEID_LEN + 1];
+    if (n == (int)sizeof(raw) && raw[4] == '-') {
+        memcpy(id, raw, 4);
+        memcpy(id + 4, raw + 5, 5);
+        id[RM_GAMEID_LEN] = '\0';
+        if (rm_is_gameid(id)) {
+            rm_strlcpy(out, id, RM_KEY_MAX);
+            log_printf("ID from UMD_DATA.BIN: %s", id);
+            return 0;
+        }
+    }
+    char shown[sizeof(raw) * 4 + 1];
+    log_printf("ID from UMD_DATA.BIN: invalid \"%s\"", show_raw(raw, n, shown, sizeof(shown)));
+    return -1;
 }
 
 /* "ms0:/PSP/GAME/FOO/EBOOT.PBP" -> "PSP/GAME/FOO" */
@@ -100,7 +173,7 @@ int title_key_get(Runlevel rl, char key[RM_KEY_MAX])
 
     switch (rl) {
     case RUNLEVEL_GAME:
-        if (gameinfo_id(key) == 0 || sfo_id(key) == 0)
+        if (gameinfo_id(key) == 0 || sfo_id(key) == 0 || umd_data_id(key) == 0)
             return 0;
         return -1;
 

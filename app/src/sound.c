@@ -19,6 +19,7 @@
 #include <zlib.h>
 
 #include "sound.h"
+#include "version.h"
 
 #define RCO_PATH     "flash0:/vsh/resource/system_plugin.rco"
 #define RCO_SIG      0x46525000u        /* "\0PRF" little-endian */
@@ -338,6 +339,7 @@ int sound_init(const char *log_dir)
         snprintf(g_log_path, sizeof(g_log_path), "%sapp_log.txt", log_dir);
         SceUID fd = sceIoOpen(g_log_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
         if (fd >= 0) sceIoClose(fd);
+        app_log("Remapper " REMAPPER_VERSION);
     }
 
     SceUID fd = sceIoOpen(RCO_PATH, PSP_O_RDONLY, 0);
