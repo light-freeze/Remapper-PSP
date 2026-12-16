@@ -58,7 +58,7 @@ typedef struct {
 
 static Wrap            g_wraps[MAX_WRAPS];
 static int             g_wrap_count;
-static rm_u32          g_block;
+static volatile rm_u32 g_block;
 static volatile rm_u32 g_state;
 static volatile int    g_passthrough;
 
@@ -131,6 +131,14 @@ static void clear_vol_flags(void)
         }
     }
     sceKernelCpuResumeIntr(intr);
+}
+
+void sysbtn_set_block(rm_u32 block)
+{
+    /* Only bits a wrapped callback covers can be hidden. */
+    rm_u32 covered = 0;
+    for (int i = 0; i < g_wrap_count; i++) covered |= g_wraps[i].mask;
+    g_block = block & covered;
 }
 
 void sysbtn_set_passthrough(int on)

@@ -13,4 +13,14 @@ const char *config_dir(void);
  */
 int config_load_for_title(const char *key, char name[RM_NAME_MAX], RmProfile *profile);
 
+/* The title's settings.ini (defaults if there is none). */
+void config_load_settings(const char *key, RmSettings *settings);
+
+/* Names of the title's remappings (the .txt files in profiles/<title folder>/), sorted the
+ * way the app lists them. Returns how many (at most `max`). */
+int config_list_profiles(const char *key, char names[][RM_NAME_MAX], int max);
+
+/* Load one of the title's remappings. Returns 1 if loaded, 0 if not. */
+int config_load_profile(const char *key, const char *name, RmProfile *profile);
+
 #endif

@@ -8,6 +8,10 @@
  * Each hook calls the original, then rewrites the returned samples in place.
  * Hooks run on the game's thread inside a syscall: keep them short, no I/O,
  * no allocation, tiny stack.
+ *
+ * In-game switching: the title's remappings are all compiled at launch
+ * (HookProfile, owned by main.c); g_cur points at the active one and each hook
+ * reads it once. Switching is one pointer write plus resetting the remap state.
  */
 #include <pspkernel.h>
 #include <pspctrl.h>
@@ -16,6 +20,7 @@
 
 #include "ark.h"
 #include "hooks.h"
+#include "notice.h"
 #include "sysbtn.h"
 
 #define CTRL_MODULE "sceController_Service"
@@ -28,18 +33,24 @@
 #define NID_PEEK_LATCH 0xB1D0E5CD
 #define NID_READ_LATCH 0x0B588501
 
+/* A switch combo let go before the hold time reaches the game as a press this
+ * long: long enough for 30 fps polling. */
+#define SWITCH_TAP_US 100000u
 
 typedef int (*CtrlBufFn)(SceCtrlData *, int);
 typedef int (*CtrlLatchFn)(SceCtrlLatch *);
 
 volatile HookStats g_hook_stats;
 
-static RmTable     g_table;
-static int         g_want_system;  /* profile maps Vol/Note/Screen */
-static int         g_want_stick;   /* profile reads or writes the stick */
 static CtrlBufFn   g_peek_pos, g_peek_neg, g_read_pos, g_read_neg;
 static CtrlLatchFn g_peek_latch, g_read_latch;
 static unsigned int g_start_us;
+
+/* The title's remappings and the one in use. */
+static const HookProfile           *g_profiles;
+static int                          g_profile_count;
+static volatile int                 g_cur_index;
+static const HookProfile *volatile  g_cur;
 
 /* Stick directions currently past the threshold (with hysteresis), and the
  * ones that turned on/off since the game's last ReadLatch. */
@@ -60,6 +71,31 @@ static volatile int g_system_owns;
  * they're let go and pressed again. */
 static volatile rm_u32 g_sys_suppress;
 
+/*
+ * Switch combo state machine:
+ *   IDLE          the combo's buttons reach the game as usual (except ones
+ *                 still held from a switch); once all are down -> PENDING
+ *                 (or switch at once with hold 0);
+ *   PENDING       all down: hidden from the game; held for the hold time ->
+ *                 switch; any let go first -> IDLE, and the game gets the
+ *                 combo as a short press;
+ *   WAIT_RELEASE  after a switch: back to IDLE once any button is let go, so
+ *                 keeping R held and pressing Screen again switches again.
+ * After a switch each button stays hidden from the game until it's let go.
+ * It starts in WAIT_RELEASE, and returns there (hiding nothing) when the Home
+ * dialog opens or closes, so buttons held at launch or across the dialog
+ * never switch.
+ */
+enum { SW_IDLE, SW_PENDING, SW_WAIT_RELEASE };
+static rm_u32         g_sw_button;      /* the combo, 0 = no switching */
+static unsigned int   g_sw_hold_us;
+static int            g_sw_state = SW_WAIT_RELEASE;
+static rm_u32         g_sw_hide;        /* combo buttons the game doesn't see now */
+static unsigned int   g_sw_t0;
+static int            g_sw_tap;
+static unsigned int   g_sw_tap_t0;
+static volatile unsigned int g_switches;
+
 int hooks_update_owner(void)
 {
     int mode = sceCtrlGetButtonMask(PSP_CTRL_CROSS);
@@ -68,6 +104,9 @@ int hooks_update_owner(void)
     if (owns != g_system_owns) {
         if (!owns)
             g_sys_suppress = RM_SYSTEM_BUTTONS;   /* narrowed to the held ones on the next read */
+        g_sw_state = SW_WAIT_RELEASE;
+        g_sw_hide = 0;
+        g_sw_tap = 0;
         g_system_owns = owns;
         sysbtn_set_passthrough(owns);
     }
@@ -76,13 +115,22 @@ int hooks_update_owner(void)
 
 int hooks_mask_base(void) { return g_mask_base; }
 int hooks_mask_mode(void) { return g_mask_mode; }
+int hooks_current(void) { return g_cur_index; }
+unsigned int hooks_switches(void) { return g_switches; }
+
+/* What the system must not see for this profile: its remapped system buttons,
+ * and the switch button if it's one. */
+static rm_u32 system_block(const HookProfile *p)
+{
+    return p->sys_sources | (g_sw_button & RM_SYSTEM_BUTTONS);
+}
 
 /* Apply the table; with chords, time-based (second step joins a bit later). */
-static rm_u32 apply_now(rm_u32 raw, rm_u32 *forced)
+static rm_u32 apply_now(const RmTable *t, rm_u32 raw, rm_u32 *forced)
 {
-    if (g_table.chords)
-        return rm_table_apply_timed(&g_table, g_chords, raw, sceKernelGetSystemTimeLow(), forced);
-    return rm_table_apply_ex(&g_table, raw, forced);
+    if (t->chords)
+        return rm_table_apply_timed(t, g_chords, raw, sceKernelGetSystemTimeLow(), forced);
+    return rm_table_apply_ex(t, raw, forced);
 }
 
 static inline int is_user_ptr(const void *p, unsigned int size)
@@ -140,12 +188,102 @@ static rm_u32 system_buttons(void)
     return sys & ~sup;
 }
 
-/* Stick position -> RM_STICK_* bits for remapped directions, tracking edges. */
-static rm_u32 stick_update(int lx, int ly)
+/* ---- in-game switching -------------------------------------------------- */
+
+/* Which of the combo's buttons are down now. */
+static rm_u32 switch_held(void)
 {
-    if (!g_table.stick_sources)
+    rm_u32 held = 0;
+    if (g_sw_button & RM_SYSTEM_BUTTONS)
+        held |= system_buttons_raw();
+    if (g_sw_button & RM_GAME_BUTTONS) {
+        SceCtrlData k;
+        if (peek_kernel(&k)) held |= k.Buttons & RM_GAME_BUTTONS;
+    }
+    return held & g_sw_button;
+}
+
+/* Move to the next remapping. Interrupts are off (see switch_poll). */
+static void do_switch(void)
+{
+    int next = (g_cur_index + 1) % g_profile_count;
+    const HookProfile *p = &g_profiles[next];
+    /* Chord and stick state belong to the old table's entries. */
+    for (int i = 0; i < RM_NUM_BUTTONS; i++) g_chords[i].active = 0;
+    g_stick_state = g_stick_made = g_stick_broke = 0;
+    g_cur_index = next;
+    g_cur = p;
+    sysbtn_set_block(system_block(p));
+    notice_show(p->notice);
+    g_switches++;
+}
+
+/*
+ * Run the switch combo's state machine. Sets *hide to the combo buttons the
+ * game mustn't see now, and returns the ones to add (a short press replayed
+ * after a combo was let go early). Called once per hook call.
+ */
+static rm_u32 switch_poll(rm_u32 *hide)
+{
+    *hide = 0;
+    if (!g_sw_button)
         return 0;
-    rm_u32 now = rm_stick_dirs(lx, ly, g_table.threshold, g_stick_state) & g_table.stick_sources;
+    rm_u32 held = switch_held();
+    int all = held == g_sw_button;
+    unsigned int now = sceKernelGetSystemTimeLow();
+
+    /* Several game threads may poll at once: keep the state consistent. */
+    int intr = sceKernelCpuSuspendIntr();
+    switch (g_sw_state) {
+    case SW_IDLE:
+        g_sw_hide &= held;               /* left over from a switch */
+        if (all) {
+            g_sw_hide = g_sw_button;
+            g_sw_tap = 0;
+            if (!g_sw_hold_us) {
+                do_switch();
+                g_sw_state = SW_WAIT_RELEASE;
+            } else {
+                g_sw_state = SW_PENDING;
+                g_sw_t0 = now;
+            }
+        }
+        break;
+    case SW_PENDING:
+        if (!all) {
+            g_sw_state = SW_IDLE;        /* let go early: give it to the game */
+            g_sw_hide = 0;
+            g_sw_tap = 1;
+            g_sw_tap_t0 = now;
+        } else if (now - g_sw_t0 >= g_sw_hold_us) {
+            do_switch();
+            g_sw_state = SW_WAIT_RELEASE;
+        }
+        break;
+    default:
+        g_sw_hide &= held;               /* each comes back once let go */
+        if (!all)
+            g_sw_state = SW_IDLE;
+        break;
+    }
+    rm_u32 inject = 0;
+    if (g_sw_tap) {
+        if (now - g_sw_tap_t0 < SWITCH_TAP_US) inject = g_sw_button;
+        else g_sw_tap = 0;
+    }
+    *hide = g_sw_hide;
+    sceKernelCpuResumeIntr(intr);
+    return inject;
+}
+
+/* ---- remapping ---------------------------------------------------------- */
+
+/* Stick position -> RM_STICK_* bits for remapped directions, tracking edges. */
+static rm_u32 stick_update(const RmTable *t, int lx, int ly)
+{
+    if (!t->stick_sources)
+        return 0;
+    rm_u32 now = rm_stick_dirs(lx, ly, t->threshold, g_stick_state) & t->stick_sources;
     g_stick_made  |= now & ~g_stick_state;
     g_stick_broke |= g_stick_state & ~now;
     g_stick_state = now;
@@ -161,17 +299,21 @@ static void remap_samples(SceCtrlData *pad, int count, int negative)
     if (hooks_update_owner())
         return;
 
-    rm_u32 sys = g_want_system ? system_buttons() : 0;
+    rm_u32 hide, inject = switch_poll(&hide);
+    const HookProfile *p = g_cur;
+    const RmTable *t = &p->table;
+    rm_u32 sys = p->want_system ? system_buttons() : 0;
     for (int i = 0; i < count; i++) {
         /* Only real button bits: in negative logic the unused high bits are
          * set, and those carry stick directions inside the table. */
         rm_u32 raw = (negative ? ~pad[i].Buttons : pad[i].Buttons) & RM_REAL_BUTTONS;
-        raw |= sys | stick_update(pad[i].Lx, pad[i].Ly);
+        raw |= sys | stick_update(t, pad[i].Lx, pad[i].Ly);
+        raw = (raw & ~hide) | inject;
 
         rm_u32 forced;
-        rm_u32 out = apply_now(raw, &forced) & RM_REAL_BUTTONS;
-        if (g_want_stick)
-            rm_stick_output(&g_table, forced, &pad[i].Lx, &pad[i].Ly);
+        rm_u32 out = apply_now(t, raw, &forced) & RM_REAL_BUTTONS;
+        if (p->want_stick)
+            rm_stick_output(t, forced, &pad[i].Lx, &pad[i].Ly);
         pad[i].Buttons = negative ? ~out : out;
     }
 }
@@ -227,27 +369,32 @@ static void remap_latch(SceCtrlLatch *l, int consume)
     if (hooks_update_owner())
         return;
 
+    rm_u32 hide, inject = switch_poll(&hide);
+    const HookProfile *p = g_cur;
+    const RmTable *t = &p->table;
+
     SceCtrlData k;
     rm_u32 raw_now, stick = 0;
     if (peek_kernel(&k)) {
         raw_now = k.Buttons & RM_GAME_BUTTONS;
-        stick = stick_update(k.Lx, k.Ly);
+        stick = stick_update(t, k.Lx, k.Ly);
     } else {
         raw_now = l->uiPress & RM_GAME_BUTTONS;
     }
-    if (g_want_system)
+    if (p->want_system)
         raw_now |= system_buttons();
+    raw_now = (raw_now & ~hide) | inject;
 
-    rm_u32 now = apply_now(raw_now | stick, 0) & RM_REAL_BUTTONS;
-    rm_u32 made = rm_table_apply(&g_table, (l->uiMake & RM_REAL_BUTTONS) | g_stick_made) & RM_REAL_BUTTONS;
-    rm_u32 brk  = rm_table_apply(&g_table, (l->uiBreak & RM_REAL_BUTTONS) | g_stick_broke) & RM_REAL_BUTTONS;
-    if (g_table.chords) {
+    rm_u32 now = apply_now(t, raw_now | stick, 0) & RM_REAL_BUTTONS;
+    rm_u32 made = rm_table_apply(t, (l->uiMake & RM_REAL_BUTTONS & ~hide) | g_stick_made) & RM_REAL_BUTTONS;
+    rm_u32 brk  = rm_table_apply(t, (l->uiBreak & RM_REAL_BUTTONS & ~hide) | g_stick_broke) & RM_REAL_BUTTONS;
+    if (t->chords) {
         /* A chord's inputs go down and up on their own schedule, not with the
          * source's edges: report them as made only once held, and as broken
          * only once let go (the now/prev diff below covers the rest). */
         rm_u32 chord_bits = 0;
-        for (int i = 0; i < g_table.count; i++)
-            if (g_table.then[i]) chord_bits |= g_table.dst[i] | g_table.then[i];
+        for (int i = 0; i < t->count; i++)
+            if (t->then[i]) chord_bits |= t->dst[i] | t->then[i];
         made = (made & ~chord_bits) | (made & chord_bits & now);
         brk  = (brk & ~chord_bits) | (brk & chord_bits & ~now);
     }
@@ -294,15 +441,19 @@ static int patch(unsigned int nid, void **orig, void *hook)
     return 1;
 }
 
-int hooks_install(const RmTable *table)
+int hooks_install(const HookProfile *profiles, int count, int active, rm_u32 switch_button,
+                  unsigned int switch_hold_us)
 {
-    g_table = *table;
+    g_profiles = profiles;
+    g_profile_count = count;
+    g_cur_index = active;
+    g_cur = &profiles[active];
+    g_sw_button = count > 0 ? switch_button : 0;
+    g_sw_hold_us = switch_hold_us;
+    g_sw_state = SW_WAIT_RELEASE;
+    g_sw_hide = 0;
+
     g_start_us = sceKernelGetSystemTimeLow();
-    g_want_system = 0;
-    for (int i = 0; i < table->count; i++)
-        if (table->src[i] & RM_SYSTEM_BUTTONS)
-            g_want_system = 1;
-    g_want_stick = table->stick_sources || table->stick_targets;
     g_mask_base = sceCtrlGetButtonMask(PSP_CTRL_CROSS);
     g_mask_mode = g_mask_base;
     g_system_owns = 0;
@@ -317,6 +468,11 @@ int hooks_install(const RmTable *table)
     n += patch(NID_READ_LATCH, (void **)&g_read_latch, hook_read_latch);
     sctrlFlushCache();
     return n;
+}
+
+rm_u32 hooks_system_block(void)
+{
+    return g_cur ? system_block(g_cur) : 0;
 }
 
 static void unpatch(void *orig, void *hook)

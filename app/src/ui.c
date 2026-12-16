@@ -15,8 +15,10 @@
 
 /*
  * One screen: the list of games. Selecting a game opens a popup with that
- * game's own named remappings (never shared with other games), "No remapping"
- * and "+ New remapping...". The one chosen there is what the plugin applies.
+ * game's own named remappings (never shared with other games), "No remapping",
+ * "+ New remapping..." and "In-game switching" (a button that cycles the
+ * game's remappings while playing). The one chosen there is what the plugin
+ * applies at launch.
  */
 
 /* ---- layout ------------------------------------------------------------ */
@@ -37,7 +39,7 @@
 
 #define PICK_ROWS  7
 
-typedef enum { MODE_LIST, MODE_PICK, MODE_EDIT, MODE_CONFIRM, MODE_UNSAVED } Mode;
+typedef enum { MODE_LIST, MODE_PICK, MODE_EDIT, MODE_CONFIRM, MODE_UNSAVED, MODE_SWITCH } Mode;
 typedef void (*ConfirmFn)(void);
 
 static struct {
@@ -51,6 +53,11 @@ static struct {
 
     /* Remapping picker for the selected title (its profiles are in S.store). */
     int  pick_sel, pick_top;
+    RmSettings settings;               /* the title's, loaded with the picker */
+
+    /* In-game switching dialog. */
+    RmSettings sw, sw_saved;
+    int        sw_sel;                 /* SW_ROW_BUTTON or SW_ROW_HOLD */
 
     /* Editor. */
     char      edit_name[RM_NAME_MAX];
@@ -679,8 +686,7 @@ static void do_delete(void)
         toast(COL_WARN, "Could not delete '%s' (error %08X)", S.pending, store_last_error());
     else
         toast(COL_DIM, "Deleted '%s'", S.pending);
-    int count = S.store.profile_count + 2;
-    if (S.pick_sel >= count) S.pick_sel = count - 1;
+    if (S.pick_sel > S.store.profile_count) S.pick_sel = S.store.profile_count;
 }
 
 /* ---- unsaved changes ---------------------------------------------------- */
@@ -771,6 +777,7 @@ static void titles_update(void)
 
     const Title *t = cur_title();
     store_load_game(&S.store, t->key);
+    store_load_settings(&S.store, &S.settings);
     const char *active = store_get_assignment(&S.store, t->key);
     S.pick_sel = 0;
     S.pick_top = 0;
@@ -781,9 +788,32 @@ static void titles_update(void)
 
 /* ---- remapping picker for one game ------------------------------------- */
 
-/* Rows: 0 = no remapping, 1..n = this game's remappings, n+1 = new. */
-static int pick_count(void) { return S.store.profile_count + 2; }
-static int pick_is_profile(int i) { return i > 0 && i < pick_count() - 1; }
+/* Rows: 0 = no remapping, 1..n = this game's remappings, n+1 = new, n+2 = in-game switching. */
+static int pick_count(void) { return S.store.profile_count + 3; }
+static int pick_new_row(void) { return S.store.profile_count + 1; }
+static int pick_switch_row(void) { return S.store.profile_count + 2; }
+static int pick_is_profile(int i) { return i > 0 && i < pick_new_row(); }
+
+static void switch_open(void);
+static void combo_label(rm_u32 m, const char *none, char *out, int size);
+
+/* "L + R, hold 1.0 s", "Note, at once" or "Off". */
+static void switch_summary(const RmSettings *st, char *out, int size)
+{
+    if (!st->switch_button) {
+        rm_strlcpy(out, "Off", size);
+        return;
+    }
+    char label[64];
+    combo_label(st->switch_button, "None", label, sizeof(label));
+    if (!st->switch_hold) {
+        snprintf(out, size, "%s, at once", label);
+    } else {
+        char h[8];
+        rm_format_hold(st->switch_hold, h, sizeof(h));
+        snprintf(out, size, "%s, hold %s s", label, h);
+    }
+}
 
 static void pick_update(void)
 {
@@ -799,14 +829,16 @@ static void pick_update(void)
         return;
     }
     if (p & S.in.accept) {
-        snd(sel == count - 1 ? SND_POPUP : SND_DECIDE);   /* "+ New remapping..." */
-        if (sel == 0) {
+        snd(sel == pick_new_row() ? SND_POPUP : SND_DECIDE);   /* "+ New remapping..." */
+        if (sel == pick_switch_row()) {
+            switch_open();
+        } else if (sel == 0) {
             if (store_set_assignment(&S.store, t->key, NULL) < 0)
                 toast(COL_WARN, "Could not write titles.txt (error %08X)", store_last_error());
             else
                 toast(COL_DIM, "No remapping for %s", t->name);
             S.mode = MODE_LIST;
-        } else if (sel == count - 1) {
+        } else if (sel == pick_new_row()) {
             char suggestion[RM_NAME_MAX], name[RM_NAME_MAX];
             suggest_name(suggestion);
             if (ask_name("Name for this remapping", suggestion, NULL, name))
@@ -866,9 +898,25 @@ static void pick_draw(void)
         unsigned col = COL_TEXT;
         int current = 0;
         if (idx == 0) { label = "No remapping"; current = !active; }
-        else if (idx == count - 1) { label = "+ New remapping..."; col = COL_ACCENT; }
+        else if (idx == pick_new_row()) { label = "+ New remapping..."; col = COL_ACCENT; }
+        else if (idx == pick_switch_row()) label = "In-game switching";
         else { label = S.store.profiles[idx - 1]; current = active && rm_strieq(active, label); }
         if (idx == S.pick_sel) gfx_rect(x + 4, ry, w - 8, ROW_H - 1, COL_SEL);
+        if (idx == pick_switch_row()) {
+            /* A setting, not a remapping: a rule above it, its value on the right. */
+            gfx_rect(x + 10, ry - 1, w - 20, 1, COL_PANEL);
+            char v[96];
+            switch_summary(&S.settings, v, sizeof(v));
+            gfx_text_clip(x + 14, ry + 14, label, col, TEXT_SZ, 150);
+            /* Right-aligned; a long combo is clipped instead of running into the label. */
+            unsigned vc = S.settings.switch_button ? COL_CHANGED : COL_DIM;
+            const int room = w - 12 - 170;
+            if (gfx_text_width(v, SMALL_SZ) > room)
+                gfx_text_clip(x + w - 12 - room, ry + 14, v, vc, SMALL_SZ, room);
+            else
+                gfx_text(x + w - 12, ry + 14, v, vc, SMALL_SZ, ALIGN_RIGHT);
+            continue;
+        }
         gfx_text_clip(x + 14, ry + 14, label, col, TEXT_SZ, w - 90);
         if (current) gfx_text(x + w - 12, ry + 14, "in use", COL_CHANGED, SMALL_SZ, ALIGN_RIGHT);
     }
@@ -880,7 +928,8 @@ static void pick_draw(void)
 
     const char *hints = pick_is_profile(S.pick_sel)
         ? "{OK} Use   {T} Edit   {S} Delete   {SELECT} Rename   {BACK} Back"
-        : S.pick_sel == 0 ? "{OK} Use   {BACK} Back" : "{OK} Create   {BACK} Back";
+        : S.pick_sel == 0 ? "{OK} Use   {BACK} Back"
+        : S.pick_sel == pick_switch_row() ? "{OK} Set up   {BACK} Back" : "{OK} Create   {BACK} Back";
     draw_hints(x + w / 2, y + h - 15, ALIGN_CENTER, hints, COL_HINT);
 }
 
@@ -888,6 +937,183 @@ static void draw_pick_bg(void)
 {
     titles_draw();
     pick_draw();
+}
+
+/* ---- in-game switching -------------------------------------------------- */
+
+/*
+ * Two rows: the switch combo, recorded like a remapping (press 1-3 buttons
+ * together, release), and the hold time. Changes are saved on leaving.
+ * Note/Screen/Vol are read through ARK's kernel bridge (input_all_buttons).
+ */
+enum { SW_ROW_BUTTON, SW_ROW_HOLD, SW_ROWS };
+
+/* "L + R + Note" with UI labels, or `none`. */
+static void combo_label(rm_u32 m, const char *none, char *out, int size)
+{
+    int n = 0;
+    out[0] = '\0';
+    for (int i = 0; i < RM_NUM_BUTTONS; i++) {
+        if (!(m & rm_buttons[i].mask)) continue;
+        n += snprintf(out + n, n < size ? size - n : 0, "%s%s", n ? " + " : "", rm_buttons[i].label);
+    }
+    if (!n) rm_strlcpy(out, none, size);
+}
+
+static void switch_open(void)
+{
+    S.sw = S.settings;
+    S.sw_saved = S.settings;
+    S.sw_sel = SW_ROW_BUTTON;
+    S.capturing = 0;
+    S.mode = MODE_SWITCH;
+}
+
+static void switch_close(void)
+{
+    S.mode = MODE_PICK;
+    if (!memcmp(&S.sw, &S.sw_saved, sizeof(S.sw)))
+        return;
+    if (store_save_settings(&S.store, &S.sw) < 0) {
+        toast(COL_WARN, "Could not save the settings (error %08X)", store_last_error());
+        return;
+    }
+    S.settings = S.sw;
+    if (S.sw.switch_button)
+        toast(COL_CHANGED, "In-game switching set for %s", cur_title()->name);
+    else
+        toast(COL_DIM, "In-game switching off for %s", cur_title()->name);
+}
+
+static void switch_update(void)
+{
+    if (S.capturing) {
+        unsigned held = input_all_buttons() & RM_SWITCH_BUTTONS;
+        if (S.capturing == 1) {           /* wait for everything to be released */
+            if (!held) S.capturing = 2;
+            return;
+        }
+        if (held) {
+            /* Everything pressed together counts, up to the limit. */
+            unsigned fresh = held & ~S.cap_mask;
+            int room = RM_SWITCH_MAX_INPUTS - rm_count_inputs(S.cap_mask);
+            while (fresh && rm_count_inputs(fresh) > room)
+                fresh &= fresh - 1;       /* keep the lowest bits that fit */
+            if ((fresh | S.cap_mask) & RM_SYSTEM_BUTTONS && !(S.cap_mask & RM_SYSTEM_BUTTONS))
+                app_log("switch: recorded a system button (%06X)", fresh);
+            S.cap_mask |= fresh;
+            S.cap_frames = 0;
+        } else if (S.cap_mask) {          /* released: commit */
+            snd(SND_POPUP);
+            S.sw.switch_button = S.cap_mask;
+            S.capturing = 0;
+            input_wait_release(&S.in);
+        } else if (++S.cap_frames > CAPTURE_TIMEOUT_FRAMES) {
+            S.capturing = 0;
+            input_wait_release(&S.in);
+        }
+        return;
+    }
+
+    unsigned p = S.in.pressed;
+    if (p & (PSP_CTRL_UP | PSP_CTRL_DOWN))
+        S.sw_sel = (S.sw_sel + 1) % SW_ROWS;
+
+    if (S.sw_sel == SW_ROW_HOLD && S.sw.switch_button) {
+        int h = S.sw.switch_hold;
+        if (p & PSP_CTRL_LEFT)  h--;
+        if (p & PSP_CTRL_RIGHT) h++;
+        if (h < 0) h = 0;
+        if (h > RM_SWITCH_HOLD_MAX) h = RM_SWITCH_HOLD_MAX;
+        S.sw.switch_hold = h;
+    }
+
+    if ((p & S.in.accept) && S.sw_sel == SW_ROW_BUTTON) {
+        snd(SND_DECIDE);
+        S.capturing = 1;
+        S.cap_mask = 0;
+        S.cap_frames = 0;
+        input_all_ok();                   /* looks the driver up (and logs) once */
+    } else if ((p & PSP_CTRL_TRIANGLE) && S.sw_sel == SW_ROW_BUTTON) {
+        snd(SND_DECIDE);
+        S.sw.switch_button = 0;
+    } else if ((p & PSP_CTRL_SQUARE) && S.sw_sel == SW_ROW_HOLD) {
+        snd(SND_DECIDE);
+        S.sw.switch_hold = RM_SWITCH_HOLD_DEFAULT;
+    } else if (p & S.in.cancel) {
+        snd(SND_CANCEL);
+        switch_close();
+    }
+}
+
+static void switch_draw(void)
+{
+    int x, y;
+    const int w = 440, h = 196;
+    draw_dialog_box(w, h, &x, &y);
+    gfx_text(x + 10, y + 18, "In-game switching", COL_TEXT, TEXT_SZ, ALIGN_LEFT);
+    gfx_text_clip(x + 10, y + 34, cur_title()->name, COL_DIM, SMALL_SZ, w - 20);
+
+    const int rx = x + 4, rw = w - 8, vx = x + 150;
+    int ry = y + 44;
+    int on = S.sw.switch_button != 0;
+    int cap = S.capturing != 0;
+    char v[64];
+
+    /* The combo, highlighted like an editor row while recording. */
+    if (S.sw_sel == SW_ROW_BUTTON) gfx_rect(rx, ry, rw, ROW_H - 1, cap ? COL_ACCENT : COL_SEL);
+    gfx_text(x + 14, ry + 14, "Switch button", cap ? COL_BG : COL_TEXT, TEXT_SZ, ALIGN_LEFT);
+    if (cap) combo_label(S.cap_mask, "Press...", v, sizeof(v));
+    else combo_label(S.sw.switch_button, "None", v, sizeof(v));
+    gfx_text_clip(vx, ry + 14, v, cap ? COL_BG : on ? COL_CHANGED : COL_DIM, TEXT_SZ, x + w - 12 - vx);
+
+    ry += ROW_H;
+    if (S.sw_sel == SW_ROW_HOLD) gfx_rect(rx, ry, rw, ROW_H - 1, COL_SEL);
+    gfx_text(x + 14, ry + 14, "Hold to switch", on ? COL_TEXT : COL_DIM, TEXT_SZ, ALIGN_LEFT);
+    char hs[8];
+    rm_format_hold(S.sw.switch_hold, hs, sizeof(hs));
+    snprintf(v, sizeof(v), S.sw.switch_hold ? "%s s" : "%s s (at once)", hs);
+    gfx_text(vx, ry + 14, v, on ? COL_TEXT : COL_DIM, TEXT_SZ, ALIGN_LEFT);
+    const int mx = x + w - 120, mw = 100;
+    gfx_rect(mx, ry + 7, mw, 6, COL_BAR);
+    gfx_rect(mx, ry + 7, mw * S.sw.switch_hold / RM_SWITCH_HOLD_MAX, 6, on ? COL_CHANGED : COL_DIM);
+
+    /* What it does. */
+    const char *lines[5];
+    int n = 0;
+    char warn[80] = "";
+    unsigned col = COL_DIM;
+    if (cap) {
+        col = COL_ACCENT;
+        lines[n++] = "Press 1-3 buttons together, then release. 5s to cancel.";
+        if (!input_all_ok())
+            lines[n++] = "Note, Screen and Vol can't be read here on this system.";
+    } else if (!on) {
+        lines[n++] = "Record a button or combo that switches this game to";
+        lines[n++] = "its next remapping while you play. A notice shows which.";
+    } else {
+        lines[n++] = S.sw.switch_hold ? "Hold it to switch to the next remapping, in list order."
+                                      : "Press it to switch to the next remapping, in list order.";
+        if (rm_count_inputs(S.sw.switch_button) > 1)
+            lines[n++] = "Each button reaches the game until all are down.";
+        if (S.sw.switch_hold)
+            lines[n++] = "Let go sooner, and the game gets it as a short press.";
+        if (S.sw.switch_button & RM_SYSTEM_BUTTONS)
+            lines[n++] = "Note/Screen/Vol in it stop their system job in this game.";
+        if (S.store.profile_count < 2)
+            snprintf(warn, sizeof(warn), "This game has %d remapping%s: add another to switch.",
+                     S.store.profile_count, S.store.profile_count == 1 ? "" : "s");
+    }
+    int ty = ry + ROW_H + 18;
+    for (int i = 0; i < n; i++, ty += 15)
+        gfx_text(x + 14, ty, lines[i], col, SMALL_SZ, ALIGN_LEFT);
+    if (warn[0])
+        gfx_text(x + 14, ty, warn, COL_WARN, SMALL_SZ, ALIGN_LEFT);
+
+    if (!cap)
+        draw_hints(x + w / 2, y + h - 15, ALIGN_CENTER,
+                   S.sw_sel == SW_ROW_BUTTON ? "{OK} Record   {T} None   {BACK} Done"
+                                             : "Left/Right Change   {S} Reset   {BACK} Done", COL_HINT);
 }
 
 /* ---- frame ------------------------------------------------------------- */
@@ -923,7 +1149,8 @@ static void update(void)
 
     /* Anything the cursor or a slider moved, for the cursor sound. */
     const Mode mode = S.mode;
-    const int before[] = { S.sel, S.pick_sel, S.edit_sel, S.unsaved_sel, S.edit.threshold, S.edit.chord_delay };
+    const int before[] = { S.sel, S.pick_sel, S.edit_sel, S.unsaved_sel, S.edit.threshold, S.edit.chord_delay,
+                           S.sw_sel, S.sw.switch_hold };
     g_sound_played = 0;
 
     switch (S.mode) {
@@ -931,10 +1158,12 @@ static void update(void)
     case MODE_PICK:    pick_update(); break;
     case MODE_CONFIRM: confirm_update(); break;
     case MODE_UNSAVED: unsaved_update(); break;
+    case MODE_SWITCH:  switch_update(); break;
     case MODE_LIST:    titles_update(); break;
     }
 
-    const int after[] = { S.sel, S.pick_sel, S.edit_sel, S.unsaved_sel, S.edit.threshold, S.edit.chord_delay };
+    const int after[] = { S.sel, S.pick_sel, S.edit_sel, S.unsaved_sel, S.edit.threshold, S.edit.chord_delay,
+                          S.sw_sel, S.sw.switch_hold };
     if (!g_sound_played && S.mode == mode && memcmp(before, after, sizeof(before)) != 0)
         sound_play(SND_CURSOR);
 }
@@ -948,6 +1177,7 @@ static void draw(void)
     case MODE_PICK:    draw_pick_bg(); break;
     case MODE_CONFIRM: draw_pick_bg(); confirm_draw(); break;
     case MODE_UNSAVED: editor_draw(); unsaved_draw(); break;
+    case MODE_SWITCH:  draw_pick_bg(); switch_draw(); break;
     case MODE_LIST:    titles_draw(); break;
     }
     draw_toast();

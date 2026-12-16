@@ -7,6 +7,7 @@
  * Config on the memory stick (<dev>:/SEPLUGINS/remapper/):
  *   titles.txt                       <title key> = <active remapping name>
  *   profiles/<title folder>/<name>.txt   that title's remappings (any number)
+ *   profiles/<title folder>/settings.ini that title's settings (in-game switching)
  * A title's remappings live in its own folder, so they're never shared with
  * another title.
  */
@@ -45,6 +46,10 @@ int  store_load_profile(const Store *s, const char *name, RmProfile *p);
 int  store_save_profile(Store *s, const char *name, const RmProfile *p);
 int  store_delete_profile(Store *s, const char *name);              /* stops using it if active */
 int  store_rename_profile(Store *s, const char *from, const char *to); /* keeps it active */
+
+/* Settings of the title last passed to store_load_game() (defaults if none saved). */
+void store_load_settings(const Store *s, RmSettings *out);
+int  store_save_settings(Store *s, const RmSettings *in);
 
 /* sceIo error code from the last failed write (0 if unknown). */
 int  store_last_error(void);

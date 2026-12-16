@@ -7,6 +7,7 @@ OBJS = \
 	src/main.o \
 	src/config.o \
 	src/sysbtn.o \
+	src/notice.o \
 	src/gameid.o \
 	src/hooks.o \
 	src/kfmt.o \

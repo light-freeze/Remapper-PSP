@@ -59,6 +59,14 @@ int rm_strieq(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
+int rm_stricmp(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        int x = rm_lower((unsigned char)*a), y = rm_lower((unsigned char)*b);
+        if (x != y || !x) return x - y;
+    }
+}
+
 int rm_is_gameid(const char *s)
 {
     for (int i = 0; i < 4; i++)
@@ -428,6 +436,68 @@ int rm_parse_chord_delay(const char *s, int len)
     if (ms < RM_CHORD_DELAY_MIN) ms = RM_CHORD_DELAY_MIN;
     if (ms > RM_CHORD_DELAY_MAX) ms = RM_CHORD_DELAY_MAX;
     return ms;
+}
+
+/* ---- per-title settings ------------------------------------------------ */
+
+void rm_settings_default(RmSettings *s)
+{
+    s->switch_button = 0;
+    s->switch_hold = RM_SWITCH_HOLD_DEFAULT;
+}
+
+int rm_parse_hold(const char *s, int len)
+{
+    int i = 0, whole = 0, frac = 0, any = 0;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        if (whole < 1000) whole = whole * 10 + (s[i] - '0');
+        i++;
+        any = 1;
+    }
+    if (i < len && s[i] == '.') {
+        i++;
+        if (i < len && s[i] >= '0' && s[i] <= '9') { frac = s[i] - '0'; any = 1; }
+        while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    while (i < len && rm_space((unsigned char)s[i])) i++;
+    if (i < len && (s[i] == 's' || s[i] == 'S')) i++;
+    while (i < len && rm_space((unsigned char)s[i])) i++;
+    if (!any || i != len) return -1;
+    int t = whole * 10 + frac;
+    return t > RM_SWITCH_HOLD_MAX ? RM_SWITCH_HOLD_MAX : t;
+}
+
+void rm_format_hold(int tenths, char *out, int size)
+{
+    if (size < 5) { if (size > 0) out[0] = '\0'; return; }
+    if (tenths < 0) tenths = 0;
+    if (tenths > 99) tenths = 99;
+    int n = 0;
+    out[n++] = (char)('0' + tenths / 10);
+    out[n++] = '.';
+    out[n++] = (char)('0' + tenths % 10);
+    out[n] = '\0';
+}
+
+static void rm_settings_kv(void *ctx, const char *k, int klen, const char *v, int vlen)
+{
+    RmSettings *s = ctx;
+    if (klen == 12 && rm_strnieq(k, "SwitchButton", 12)) {
+        int ok;
+        rm_u32 b = rm_parse_buttons(v, vlen, &ok);
+        /* 1-3 real buttons; anything else (the stick, too many) turns switching off. */
+        int n = rm_count_inputs(b);
+        s->switch_button = (ok && n >= 1 && n <= RM_SWITCH_MAX_INPUTS && !(b & ~RM_SWITCH_BUTTONS)) ? b : 0;
+    } else if (klen == 10 && rm_strnieq(k, "SwitchHold", 10)) {
+        int t = rm_parse_hold(v, vlen);
+        if (t >= 0) s->switch_hold = t;
+    }
+}
+
+void rm_settings_parse(RmSettings *s, const char *text, int len)
+{
+    rm_settings_default(s);
+    rm_parse_kv(text, len, rm_settings_kv, s);
 }
 
 /* ---- titles ------------------------------------------------------------ */

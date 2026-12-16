@@ -94,3 +94,71 @@ int config_load_for_title(const char *key, char name[RM_NAME_MAX], RmProfile *pr
     log_printf("Loaded %s (%d rules)", path, rules);
     return 1;
 }
+
+void config_load_settings(const char *key, RmSettings *settings)
+{
+    char path[RM_PATH_MAX], dir[RM_KEY_MAX];
+    int len;
+    SceUID block;
+    rm_settings_default(settings);
+    rm_key_dirname(key, dir, sizeof(dir));
+    k_snprintf(path, sizeof(path), "%s%s%s/%s", g_dir, RM_PROFILES_DIR, dir, RM_SETTINGS_FILE);
+    char *text = read_file(path, &len, &block);
+    if (!text)
+        return;
+    rm_settings_parse(settings, text, len);
+    sceKernelFreePartitionMemory(block);
+}
+
+int config_list_profiles(const char *key, char names[][RM_NAME_MAX], int max)
+{
+    char path[RM_PATH_MAX], dir[RM_KEY_MAX];
+    rm_key_dirname(key, dir, sizeof(dir));
+    k_snprintf(path, sizeof(path), "%s%s%s", g_dir, RM_PROFILES_DIR, dir);
+    SceUID d = sceIoDopen(path);
+    if (d < 0)
+        return 0;
+
+    const int ext = rm_strlen(RM_PROFILE_EXT);
+    int n = 0;
+    SceIoDirent ent;
+    memset(&ent, 0, sizeof(ent));
+    while (sceIoDread(d, &ent) > 0) {
+        int len = rm_strlen(ent.d_name);
+        if (!FIO_S_ISDIR(ent.d_stat.st_mode) && len > ext && len - ext < RM_NAME_MAX &&
+            rm_strieq(ent.d_name + len - ext, RM_PROFILE_EXT)) {
+            /* Insert in order (case-insensitive, like the app's list), keeping
+             * the first `max` in that order whatever order the folder has. */
+            char name[RM_NAME_MAX];
+            for (int i = 0; i < len - ext; i++) name[i] = ent.d_name[i];
+            name[len - ext] = '\0';
+            int at = n < max ? n : max - 1;
+            if (n < max || rm_stricmp(names[at], name) > 0) {
+                while (at > 0 && rm_stricmp(names[at - 1], name) > 0) {
+                    rm_strlcpy(names[at], names[at - 1], RM_NAME_MAX);
+                    at--;
+                }
+                rm_strlcpy(names[at], name, RM_NAME_MAX);
+                if (n < max) n++;
+            }
+        }
+        memset(&ent, 0, sizeof(ent));
+    }
+    sceIoDclose(d);
+    return n;
+}
+
+int config_load_profile(const char *key, const char *name, RmProfile *profile)
+{
+    char path[RM_PATH_MAX], dir[RM_KEY_MAX];
+    int len;
+    SceUID block;
+    rm_key_dirname(key, dir, sizeof(dir));
+    k_snprintf(path, sizeof(path), "%s%s%s/%s%s", g_dir, RM_PROFILES_DIR, dir, name, RM_PROFILE_EXT);
+    char *text = read_file(path, &len, &block);
+    if (!text)
+        return 0;
+    rm_profile_parse(profile, text, len);
+    sceKernelFreePartitionMemory(block);
+    return 1;
+}

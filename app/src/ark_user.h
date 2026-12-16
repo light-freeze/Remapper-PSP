@@ -55,4 +55,16 @@ _Static_assert(sizeof(ArkSEConfig) == 36, "ArkSEConfig must match ARK-4's SEConf
  * ARK-5: 0) and means nothing to us: check the copied magic instead. */
 int sctrlSEGetConfigEx(ArkSEConfig *config, int size);
 
+/* SystemCtrlForUser 0x159AF5CC: address of a function exported by a loaded
+ * module (kernel ones included), 0 if not found. */
+unsigned int sctrlHENFindFunction(const char *module, const char *library, unsigned int nid);
+
+/* KUBridge 0x9060F69D: call a kernel-mode function with k1 = 0. Arguments in,
+ * results out; returns < 0 on error. Layout from ARK's kubridge.h. */
+typedef struct {
+    unsigned int arg[12];
+    unsigned int ret1, ret2;
+} KernelCallArg;
+int kuKernelCall(void *func, KernelCallArg *args);
+
 #endif

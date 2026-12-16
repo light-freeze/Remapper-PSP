@@ -44,6 +44,11 @@ Remapper has two parts:
 - **System buttons as inputs.** Vol +, Vol -, Note and Screen can be mapped to game buttons or the stick. While
   that game runs, a mapped system button stops doing its usual job (volume, brightness...), except while the
   Home menu is open, where it works normally.
+- **Switch remappings in game.** Give a game a switch button, or a combo of up to 3 buttons, and holding it
+  moves to that game's next remapping. A notice in the top-left corner shows which one is in use, e.g.
+  "Remapper: Boss fight (2/3)". The hold time is adjustable (0-2 s; 0 switches at once). The buttons still
+  reach the game until the whole combo is down. Switching in game doesn't change which remapping the game
+  starts with. PS1 titles don't show the notice.
 - **The UMD drive.** The app lists the disc in the UMD drive at the top of the game list with a "UMD" tag. It
   never spins up the drive if "Disable UMD Drive" is on in ARK's settings.
 
@@ -90,6 +95,9 @@ The app warns you if `remapper.prx` is missing from `PLUGINS.TXT` or turned off 
    | Select | Rename it |
 
    Choose **+ New remapping...** to create one, or **No remapping** to turn remapping off for that game.
+   Choose **In-game switching** to set the button or combo that switches between the game's remappings while
+   you play: press Accept on "Switch button", then press 1 to 3 buttons together and release. Set the hold
+   time with Left/Right. Changes are saved when you leave with Back.
 3. In the editor, the left column lists each input and the right column shows what the game sees when you
    press it.
    - **Set a mapping:** select an input and press Accept, then press the button or buttons it should become.
@@ -134,6 +142,19 @@ The app writes everything for you, but the files are plain text and can be edite
     `Select`, `StickUp`, `StickDown`, `StickLeft`, `StickRight`, `VolUp`, `VolDown`, `Note`, `Screen`.
   - `StickThreshold` is how far the stick must be pushed for a `Stick` input to count: 0 is the centre, 1 is the
     edge, and the default is 0.20.
+
+- **`profiles/<game>/settings.ini`** holds the game's in-game switching setting:
+
+  ```
+  SwitchButton = R + Screen
+  SwitchHold = 1.0
+  ```
+
+  - `SwitchButton` is 1 to 3 buttons (not stick directions) joined with `+`, or `None`.
+  - `SwitchHold` is how long to hold them, in seconds (0.0-2.0). Let go sooner, and the game gets them as a
+    short press. With 0 the switch happens as soon as all are down.
+  - Remappings are switched in name order, wrapping around after the last.
+  - A system button in the combo stops doing its usual job in that game, except in the Home menu.
 
 Every time a game starts, the plugin writes `SEPLUGINS/remapper/log.txt`, which helps when something doesn't
 work as expected.

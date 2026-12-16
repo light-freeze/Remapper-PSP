@@ -293,6 +293,60 @@ static void test_gameid(void)
     CHECK(!rm_is_gameid("PSP/GAME/"));
 }
 
+static RmSettings settings(const char *text)
+{
+    RmSettings st;
+    rm_settings_parse(&st, text, (int)strlen(text));
+    return st;
+}
+
+static void test_settings(void)
+{
+    RmSettings st = settings("");
+    CHECK(st.switch_button == 0 && st.switch_hold == RM_SWITCH_HOLD_DEFAULT);
+
+    st = settings("# comment\nSwitchButton = Note\nSwitchHold = 0.5\n");
+    CHECK(st.switch_button == RM_NOTE && st.switch_hold == 5);
+    st = settings("switchbutton = select\nswitchhold = 2s\n");
+    CHECK(st.switch_button == RM_SELECT && st.switch_hold == 20);
+    st = settings("SwitchButton = Triangle\nSwitchHold = 0\n");
+    CHECK(st.switch_button == RM_TRIANGLE && st.switch_hold == 0);
+
+    /* Combos of up to 3 real buttons. */
+    CHECK(settings("SwitchButton = L + R\n").switch_button == (RM_LTRIGGER | RM_RTRIGGER));
+    CHECK(settings("SwitchButton = Note + R + Select\n").switch_button == (RM_NOTE | RM_RTRIGGER | RM_SELECT));
+
+    /* Too many, the stick, or unknown: off. */
+    CHECK(settings("SwitchButton = L + R + Select + Start\n").switch_button == 0);
+    CHECK(settings("SwitchButton = StickUp\n").switch_button == 0);
+    CHECK(settings("SwitchButton = L + StickUp\n").switch_button == 0);
+    CHECK(settings("SwitchButton = Bogus\n").switch_button == 0);
+    CHECK(settings("SwitchButton = None\n").switch_button == 0);
+
+    /* Hold: clamped, bad values ignored. */
+    CHECK(settings("SwitchHold = 9.9\n").switch_hold == RM_SWITCH_HOLD_MAX);
+    CHECK(settings("SwitchHold = abc\n").switch_hold == RM_SWITCH_HOLD_DEFAULT);
+    CHECK(rm_parse_hold("1.25", 4) == 12);
+    CHECK(rm_parse_hold(".5", 2) == 5);
+    CHECK(rm_parse_hold("", 0) == -1);
+
+    char buf[8];
+    rm_format_hold(0, buf, sizeof(buf));
+    CHECK(strcmp(buf, "0.0") == 0);
+    rm_format_hold(15, buf, sizeof(buf));
+    CHECK(strcmp(buf, "1.5") == 0);
+    rm_format_hold(20, buf, sizeof(buf));
+    CHECK(strcmp(buf, "2.0") == 0);
+}
+
+static void test_stricmp(void)
+{
+    CHECK(rm_stricmp("abc", "ABC") == 0);
+    CHECK(rm_stricmp("Boss", "attack") > 0);
+    CHECK(rm_stricmp("Mapping 1", "mapping 2") < 0);
+    CHECK(rm_stricmp("ab", "abc") < 0);
+}
+
 int main(void)
 {
     test_parse_buttons();
@@ -306,6 +360,8 @@ int main(void)
     test_dirname();
     test_stick();
     test_chord();
+    test_settings();
+    test_stricmp();
     if (failures) {
         printf("%d check(s) failed\n", failures);
         return 1;

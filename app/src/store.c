@@ -440,6 +440,49 @@ int store_rename_profile(Store *s, const char *from, const char *to)
     return 0;
 }
 
+/* ---- per-title settings ------------------------------------------------ */
+
+static void settings_path(const Store *s, char *out, int size)
+{
+    char dir[RM_KEY_MAX];
+    rm_key_dirname(s->game_key, dir, sizeof(dir));
+    snprintf(out, size, "%s%s%s/%s", s->dir, RM_PROFILES_DIR, dir, RM_SETTINGS_FILE);
+}
+
+void store_load_settings(const Store *s, RmSettings *out)
+{
+    char path[RM_PATH_MAX];
+    int len;
+    settings_path(s, path, sizeof(path));
+    char *text = read_file(path, &len);
+    if (!text) {
+        rm_settings_default(out);
+        return;
+    }
+    rm_settings_parse(out, text, len);
+    free(text);
+}
+
+int store_save_settings(Store *s, const RmSettings *in)
+{
+    char buf[640], path[RM_PATH_MAX], button[64], hold[8];
+    if (in->switch_button) rm_format_buttons(in->switch_button, button, sizeof(button));
+    else rm_strlcpy(button, "None", sizeof(button));
+    rm_format_hold(in->switch_hold, hold, sizeof(hold));
+    int n = snprintf(buf, sizeof(buf),
+                     "# Remapper: settings for this game. Edit with the Remapper app or by hand.\n"
+                     "# SwitchButton = <button> | <button + button (+ button)> | None\n"
+                     "#   In game, holding all of them switches to this game's next remapping (in name order).\n"
+                     "#   Each reaches the game until all are down.\n"
+                     "# SwitchHold = <seconds, 0.0 to 2.0>\n"
+                     "#   How long to hold them. Let go sooner and the game gets a short press. 0 = at once.\n"
+                     "SwitchButton = %s\n"
+                     "SwitchHold = %s\n",
+                     button, hold);
+    settings_path(s, path, sizeof(path));
+    return write_file(path, buf, n);
+}
+
 /* ---- migration from shared profiles ------------------------------------ */
 
 /*

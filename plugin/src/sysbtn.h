@@ -14,6 +14,10 @@
  */
 int    sysbtn_install(rm_u32 block);
 
+/* Change which buttons are hidden (a subset of what sysbtn_install covered),
+ * e.g. when the remapping is switched in game. */
+void   sysbtn_set_block(rm_u32 block);
+
 /* Put the original callbacks back (only slots that still hold our wrapper). */
 void   sysbtn_uninstall(void);
 

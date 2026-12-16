@@ -9,6 +9,9 @@
  *                         <physical input> = <input(s) the game sees> | None
  *                         <physical input> = <first> > <then>   (chord, see below)
  *                         StickThreshold = 0.50
+ *   profiles/<title folder>/settings.ini   (per title, not a remapping)
+ *                         SwitchButton = Note   (cycles the title's remappings in game; None = off)
+ *                         SwitchHold = 1.0      (seconds held to switch; 0 = on press)
  *
  * Title keys:
  *   - PSP ISO / UMD / PSN / PS1 EBOOT: the 9-character disc ID, e.g. ULUS10013
@@ -34,6 +37,7 @@ typedef unsigned int rm_u32;
 #define RM_TITLES_FILE    "titles.txt"
 #define RM_PROFILES_DIR   "profiles/"
 #define RM_PROFILE_EXT    ".txt"
+#define RM_SETTINGS_FILE  "settings.ini"
 
 #define RM_NAME_MAX       32   /* profile name incl. NUL */
 #define RM_PATH_MAX       200  /* longest config file path incl. NUL */
@@ -137,6 +141,32 @@ typedef struct {
     unsigned int chord_delay_us;    /* from RmProfile.chord_delay */
 } RmTable;
 
+/*
+ * Per-title settings. In-game switching: holding all of `switch_button` (1 to
+ * RM_SWITCH_MAX_INPUTS buttons pressed together) for `hold` tenths of a second
+ * moves to the title's next remapping (in name order, wrapping). Each button
+ * reaches the game as usual until all of them are down; a combo let go before
+ * the hold time reaches the game as a short press. With hold 0 the switch
+ * happens as soon as all are down.
+ */
+#define RM_SWITCH_HOLD_DEFAULT 10   /* tenths of a second */
+#define RM_SWITCH_HOLD_MAX     20
+#define RM_SWITCH_MAX_INPUTS   3
+/* Inputs that can be in the switch combo: any real button (not the stick). */
+#define RM_SWITCH_BUTTONS (RM_GAME_BUTTONS | RM_SYSTEM_BUTTONS)
+
+typedef struct {
+    rm_u32 switch_button;   /* 1-3 of RM_SWITCH_BUTTONS held together, 0 = off */
+    int    switch_hold;     /* tenths of a second, 0..RM_SWITCH_HOLD_MAX */
+} RmSettings;
+
+void   rm_settings_default(RmSettings *s);
+void   rm_settings_parse(RmSettings *s, const char *text, int len);
+/* "1.5" or "1.5s" -> 15 (tenths, clamped to 0..RM_SWITCH_HOLD_MAX). Returns -1 if not a number. */
+int    rm_parse_hold(const char *s, int len);
+/* 15 -> "1.5". */
+void   rm_format_hold(int tenths, char *out, int size);
+
 void   rm_profile_default(RmProfile *p);
 int    rm_profile_is_default(const RmProfile *p);
 /* Parse profile text. Unknown lines are ignored. Returns number of rules read. */
@@ -223,6 +253,8 @@ int    rm_titles_find(const char *text, int len, const char *key, char *name, in
 int    rm_strlen(const char *s);
 void   rm_strlcpy(char *dst, const char *src, int size);
 int    rm_strieq(const char *a, const char *b);
+/* ASCII case-insensitive order, like strcasecmp: <0, 0, >0. */
+int    rm_stricmp(const char *a, const char *b);
 int    rm_strnieq(const char *a, const char *b, int n);
 int    rm_is_gameid(const char *s);
 /* Normalize a key in place: trim, uppercase, '\\' -> '/', strip leading '/' and trailing '/'. */
