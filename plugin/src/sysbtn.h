@@ -23,5 +23,13 @@ int    sysbtn_active(void);
 void   sysbtn_log_stats(const char *when);
 /* Vol/Note/Screen bits currently held, as seen by the wrapped callbacks. */
 rm_u32 sysbtn_state(void);
+/* Nonzero: hide nothing (the system has taken the game's buttons). Turning it
+ * off stops a volume ramp started meanwhile by a remapped Vol button. */
+void   sysbtn_set_passthrough(int on);
+/* Call periodically (thread context): re-clears impose's Vol flags while a
+ * remapped Vol button is held, in case impose wrote them back. */
+void   sysbtn_tick(void);
+/* How many times impose's Vol press flags were cleared (for the log). */
+unsigned int sysbtn_vol_cleared(void);
 
 #endif

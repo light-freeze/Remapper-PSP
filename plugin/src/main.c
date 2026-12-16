@@ -21,22 +21,53 @@
 
 PSP_MODULE_INFO("Remapper", PSP_MODULE_KERNEL, 0, 2);
 
-/* Logs hook call counts once the game is running, to confirm on hardware
- * which sceCtrl functions the title uses. */
-static SceUID g_stats_thread = -1;
+/*
+ * Runs for the whole game:
+ *   - every 50 ms, checks whether the system has taken the game's buttons
+ *     (Home dialog, screen off), so remapped Vol etc. work then even if the
+ *     game stops reading input; logs each change (a limited number);
+ *   - 30 s in, logs which sceCtrl functions the title used, for hardware
+ *     debugging. Little memory-stick I/O during play.
+ */
+static SceUID g_monitor_thread = -1;
 
-static int stats_thread(SceSize args, void *argp)
+#define OWNER_LOG_MAX 40
+
+static void log_stats(void)
 {
-    /* One summary, 30 s in: enough to diagnose, little memory-stick I/O during play. */
-    sceKernelDelayThread(30 * 1000 * 1000);
     volatile HookStats *s = &g_hook_stats;
     log_printf("After 30s: peekPos=%u peekNeg=%u readPos=%u readNeg=%u peekLatch=%u readLatch=%u",
                s->peek_pos, s->peek_neg, s->read_pos, s->read_neg, s->peek_latch, s->read_latch);
     log_printf("After 30s: system buttons seen 0x%06X in %u reads, first at %u ms",
                s->system_bits_seen, s->system_samples, s->system_first_ms ? s->system_first_ms - 1 : 0);
     sysbtn_log_stats("After 30s:");
-    g_stats_thread = -1;
-    return sceKernelExitDeleteThread(0);
+}
+
+static int monitor_thread(SceSize args, void *argp)
+{
+    unsigned int start = sceKernelGetSystemTimeLow();
+    int stats_done = 0, owner = 0, logged = 0;
+    for (;;) {
+        sceKernelDelayThread(50 * 1000);
+        unsigned int ms = (sceKernelGetSystemTimeLow() - start) / 1000;
+        int now = hooks_update_owner();
+        sysbtn_tick();
+        if (now != owner) {
+            owner = now;
+            if (logged < OWNER_LOG_MAX) {
+                logged++;
+                log_printf("%u ms: %s (Cross mask mode %d, %d at launch; Vol ramps stopped so far: %u)", ms,
+                           now ? "system took the buttons (Home dialog or screen off): system buttons work normally"
+                               : "game has the buttons again",
+                           hooks_mask_mode(), hooks_mask_base(), sysbtn_vol_cleared());
+            }
+        }
+        if (!stats_done && ms >= 30000) {
+            stats_done = 1;
+            log_stats();
+        }
+    }
+    return 0;
 }
 
 static void describe_profile(const RmProfile *p)
@@ -104,9 +135,11 @@ int module_start(SceSize args, void *argp)
     if (sys)
         sysbtn_install(sys);
 
-    SceUID th = sceKernelCreateThread("RemapperStats", stats_thread, 0x70, 0x1000, 0, NULL);
+    log_printf("Cross mask mode at launch: %d", hooks_mask_base());
+
+    SceUID th = sceKernelCreateThread("RemapperMonitor", monitor_thread, 0x70, 0x1000, 0, NULL);
     if (th >= 0 && sceKernelStartThread(th, 0, NULL) >= 0)
-        g_stats_thread = th;
+        g_monitor_thread = th;
     return 0;
 }
 
@@ -117,9 +150,9 @@ int module_start(SceSize args, void *argp)
  */
 int module_stop(SceSize args, void *argp)
 {
-    if (g_stats_thread >= 0) {
-        sceKernelTerminateDeleteThread(g_stats_thread);
-        g_stats_thread = -1;
+    if (g_monitor_thread >= 0) {
+        sceKernelTerminateDeleteThread(g_monitor_thread);
+        g_monitor_thread = -1;
     }
     sysbtn_uninstall();
     hooks_uninstall();

@@ -12,6 +12,16 @@
  * impose's own gp value, then swap in our wrapper. The wrapper runs in
  * interrupt context with impose's gp: it must be tiny and must not use gp
  * (the plugin is built with -G0). Nothing is changed if any check fails.
+ *
+ * While the system has taken the game's buttons (Home dialog, screen off;
+ * see sysbtn_set_passthrough) nothing is hidden, so Vol etc. work normally.
+ *
+ * impose's Vol callback only sets "Vol+/Vol- pressed" flags in its state
+ * struct; its own thread then steps the volume for as long as a flag is set
+ * and a kernel peek (which no button mask hides) shows the button held. So
+ * when blocking resumes with Vol still held, we clear those flags, or the
+ * volume keeps ramping. The flag is found by decoding the callback's first
+ * instructions (see find_vol_flag); if they don't match, we don't touch it.
  */
 #include <pspkernel.h>
 #include <psploadcore.h>
@@ -37,16 +47,25 @@ typedef struct {
     unsigned int           mask;   /* buttons this callback watches */
     volatile unsigned int  calls, hidden, passed;   /* diagnostics */
     volatile unsigned int  last_cur;
+    unsigned int           seen;   /* the state impose was last shown */
+    int                    primed;
 } Wrap;
 
 #define MAX_WRAPS 4
 /* Bits a special-button mask may contain: Home, Hold, Wlan, Remote, Vol, Screen, Note, Disc, MS. */
 #define SPECIAL_BITS 0x03FF0000u
+#define VOL_BITS     0x00300000u   /* Vol+ | Vol-; also impose's press-flag bits */
 
 static Wrap            g_wraps[MAX_WRAPS];
 static int             g_wrap_count;
 static rm_u32          g_block;
 static volatile rm_u32 g_state;
+static volatile int    g_passthrough;
+
+/* impose's Vol press flags: *g_vol_state + g_vol_flag_off (0 = not found). */
+static const volatile unsigned int *g_vol_state;
+static unsigned int                 g_vol_flag_off;
+static volatile unsigned int        g_vol_cleared;
 
 static void wrap_call(Wrap *w, unsigned int cur, unsigned int last, void *arg)
 {
@@ -55,17 +74,22 @@ static void wrap_call(Wrap *w, unsigned int cur, unsigned int last, void *arg)
     w->calls++;
     w->last_cur = cur;
 
-    rm_u32 b = g_block & w->mask;
-    if (b) {
-        /* Hide the remapped buttons from the system. If nothing else this
-         * callback cares about changed, don't call it at all. */
-        if (((cur ^ last) & w->mask & ~b) == 0) {
-            w->hidden++;
-            return;
-        }
-        cur &= ~b;
-        last &= ~b;
+    /* Hide the remapped buttons from the system, unless it has taken the
+     * game's buttons. */
+    rm_u32 b = g_passthrough ? 0 : (g_block & w->mask);
+    if (!w->primed) {
+        w->seen = last & ~b;
+        w->primed = 1;
     }
+    cur &= ~b;
+    /* Give impose the state it last saw as `last`, not the real one, so its
+     * edges stay consistent when blocking starts or stops mid-press. */
+    last = (last & ~w->mask) | (w->seen & w->mask);
+    if (((cur ^ last) & w->mask) == 0) {
+        w->hidden++;   /* nothing it would notice changed: don't call it */
+        return;
+    }
+    w->seen = cur;
     w->passed++;
     w->orig(cur, last, arg);
 }
@@ -80,12 +104,91 @@ static const BtnCallback g_entry[MAX_WRAPS] = { wrap0, wrap1, wrap2, wrap3 };
 
 int sysbtn_active(void) { return g_wrap_count > 0; }
 rm_u32 sysbtn_state(void) { return g_state; }
+unsigned int sysbtn_vol_cleared(void) { return g_vol_cleared; }
 
 static unsigned int phys(unsigned int a) { return a & 0x1FFFFFFF; }
+
+static int kernel_ram(unsigned int a)
+{
+    return (a & 0xE0000000) == 0x80000000 && phys(a) >= 0x08000000 && phys(a) < 0x0C000000 && !(a & 3);
+}
+
+/* Clear impose's press flags for the remapped Vol buttons (stops a ramp that
+ * started while nothing was hidden). Interrupts off: the callback sets these
+ * flags from the vblank interrupt. */
+static void clear_vol_flags(void)
+{
+    rm_u32 bits = g_block & VOL_BITS;
+    if (!g_vol_state || !bits)
+        return;
+    int intr = sceKernelCpuSuspendIntr();
+    unsigned int st = *g_vol_state;
+    if (kernel_ram(st)) {
+        volatile unsigned int *flags = (volatile unsigned int *)(st + g_vol_flag_off);
+        if (*flags & bits) {
+            *flags &= ~bits;
+            g_vol_cleared++;
+        }
+    }
+    sceKernelCpuResumeIntr(intr);
+}
+
+void sysbtn_set_passthrough(int on)
+{
+    g_passthrough = on;
+    if (!on)
+        clear_vol_flags();
+}
+
+void sysbtn_tick(void)
+{
+    /* Normally a no-op: covers impose's thread writing the flags back from a
+     * stale copy right as we cleared them. Only while a remapped Vol is held. */
+    if (!g_passthrough && (g_state & g_block & VOL_BITS))
+        clear_vol_flags();
+}
 
 static int in_range(unsigned int w, unsigned int lo, unsigned int hi)
 {
     return phys(w) >= phys(lo) && phys(w) < phys(hi);
+}
+
+/*
+ * impose's Vol callback starts   lui rX, hi ; lw rS, lo(rX)   loading its
+ * state-struct pointer, then sets the press flags with  sw rT, off(rS)  (the
+ * first store through rS). On 6.6x: state pointer at impose data+8, flags at
+ * +0xC4. Anything else: leave it alone.
+ */
+static void find_vol_flag(const Wrap *w, unsigned int itext, unsigned int iend)
+{
+    const unsigned int *code = (const unsigned int *)w->orig;
+    unsigned int i0 = code[0], i1 = code[1];
+    unsigned int rx = (i0 >> 16) & 31, rs = (i1 >> 16) & 31;
+    if ((i0 >> 26) != 0x0F || (i1 >> 26) != 0x23 || ((i1 >> 21) & 31) != rx || !rs) {
+        log_printf("sysbtn: Vol callback starts 0x%08X 0x%08X, not recognized; Vol flags not cleared", i0, i1);
+        return;
+    }
+    unsigned int ptr = (i0 << 16) + (unsigned int)(int)(short)(i1 & 0xFFFF);
+    if (!in_range(ptr, itext, iend) || (ptr & 3)) {
+        log_printf("sysbtn: Vol state pointer 0x%08X outside impose; Vol flags not cleared", ptr);
+        return;
+    }
+    unsigned int off = 0;
+    for (int k = 2; k < 40 && code[k] != 0x03E00008u /* jr ra */; k++) {
+        unsigned int ins = code[k];
+        if ((ins >> 26) == 0x2B && ((ins >> 21) & 31) == rs) {
+            off = ins & 0xFFFF;
+            break;
+        }
+    }
+    unsigned int st = *(const volatile unsigned int *)ptr;
+    if (!off || off >= 0x1000 || (off & 3) || !kernel_ram(st)) {
+        log_printf("sysbtn: Vol flags not found (state 0x%08X off 0x%X); Vol flags not cleared", st, off);
+        return;
+    }
+    g_vol_flag_off = off;
+    g_vol_state = (const volatile unsigned int *)ptr;
+    log_printf("sysbtn: Vol press flags at [impose+0x%05X]+0x%X", phys(ptr) - phys(itext), off);
 }
 
 int sysbtn_install(rm_u32 block)
@@ -156,10 +259,13 @@ int sysbtn_install(rm_u32 block)
     g_wrap_count = n;
     sceKernelCpuResumeIntr(intr);
 
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n; i++) {
         log_printf("sysbtn: wrapped callback for 0x%08X (impose+0x%05X)%s", g_wraps[i].mask,
                    phys((unsigned int)g_wraps[i].orig) - phys(itext),
                    (g_wraps[i].mask & block) ? ", blocking remapped buttons" : "");
+        if (g_wraps[i].mask & block & VOL_BITS)
+            find_vol_flag(&g_wraps[i], itext, iend);
+    }
     return n;
 }
 

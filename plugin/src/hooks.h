@@ -13,6 +13,16 @@ typedef struct {
 
 extern volatile HookStats g_hook_stats;
 
+/*
+ * Check whether the system has taken the game's buttons (Home dialog, screen
+ * off) and tell sysbtn. Returns nonzero while it has. Called by the hooks and
+ * by a polling thread, so it doesn't depend on the game reading input.
+ */
+int hooks_update_owner(void);
+/* Cross's button-mask mode at launch, and the latest one read (for the log). */
+int hooks_mask_base(void);
+int hooks_mask_mode(void);
+
 /* Install sceCtrl hooks that apply `table`. Returns number of hooks installed. */
 int hooks_install(const RmTable *table);
 /* Point the syscalls back at the originals (only entries that are still ours). */

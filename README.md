@@ -42,7 +42,8 @@ Remapper has two parts:
 - **Analog stick directions as inputs.** Pushing the stick past an adjustable threshold can press a button
   instead of moving the stick, and a button can push the stick fully in a direction.
 - **System buttons as inputs.** Vol +, Vol -, Note and Screen can be mapped to game buttons or the stick. While
-  that game runs, a mapped system button stops doing its usual job (volume, brightness...).
+  that game runs, a mapped system button stops doing its usual job (volume, brightness...), except while the
+  Home menu is open, where it works normally.
 - **The UMD drive.** The app lists the disc in the UMD drive at the top of the game list with a "UMD" tag. It
   never spins up the drive if "Disable UMD Drive" is on in ARK's settings.
 

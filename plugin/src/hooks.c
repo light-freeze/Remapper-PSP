@@ -11,6 +11,7 @@
  */
 #include <pspkernel.h>
 #include <pspctrl.h>
+#include <pspctrl_kernel.h>
 #include <pspsdk.h>
 
 #include "ark.h"
@@ -47,6 +48,34 @@ static rm_u32 g_stick_state, g_stick_made, g_stick_broke;
 static rm_u32 g_latch_prev;
 /* Chord playback, one per table entry. */
 static RmChordState g_chords[RM_NUM_BUTTONS];
+
+/* Whether the system has taken the game's buttons (Home dialog, screen off).
+ * It does that through the driver's button mask, so Cross's mask mode differs
+ * from what it was at launch. */
+static int          g_mask_base;
+static volatile int g_mask_mode;
+static volatile int g_system_owns;
+/* System buttons held when the system gave the buttons back were doing their
+ * system job (e.g. volume in the Home dialog): the game doesn't see them until
+ * they're let go and pressed again. */
+static volatile rm_u32 g_sys_suppress;
+
+int hooks_update_owner(void)
+{
+    int mode = sceCtrlGetButtonMask(PSP_CTRL_CROSS);
+    int owns = mode != g_mask_base;
+    g_mask_mode = mode;
+    if (owns != g_system_owns) {
+        if (!owns)
+            g_sys_suppress = RM_SYSTEM_BUTTONS;   /* narrowed to the held ones on the next read */
+        g_system_owns = owns;
+        sysbtn_set_passthrough(owns);
+    }
+    return owns;
+}
+
+int hooks_mask_base(void) { return g_mask_base; }
+int hooks_mask_mode(void) { return g_mask_mode; }
 
 /* Apply the table; with chords, time-based (second step joins a bit later). */
 static rm_u32 apply_now(rm_u32 raw, rm_u32 *forced)
@@ -91,7 +120,7 @@ static int peek_kernel(SceCtrlData *k)
 
 /* Vol/Note/Screen held now: from the wrapped system callbacks when we have
  * them (reliable, and the only option once they're blocked), else a peek. */
-static rm_u32 system_buttons(void)
+static rm_u32 system_buttons_raw(void)
 {
     if (sysbtn_active()) {
         rm_u32 sys = sysbtn_state();
@@ -100,6 +129,15 @@ static rm_u32 system_buttons(void)
     }
     SceCtrlData k;
     return peek_kernel(&k) ? k.Buttons & RM_SYSTEM_BUTTONS : 0;
+}
+
+/* What the game may see of them: minus the ones still suppressed. */
+static rm_u32 system_buttons(void)
+{
+    rm_u32 sys = system_buttons_raw();
+    rm_u32 sup = g_sys_suppress & sys;   /* released ones stop being suppressed */
+    g_sys_suppress = sup;
+    return sys & ~sup;
 }
 
 /* Stick position -> RM_STICK_* bits for remapped directions, tracking edges. */
@@ -117,6 +155,10 @@ static rm_u32 stick_update(int lx, int ly)
 static void remap_samples(SceCtrlData *pad, int count, int negative)
 {
     if (count <= 0 || !is_user_ptr(pad, count * sizeof(SceCtrlData)))
+        return;
+    /* The system has the buttons: the game gets what the driver gives it
+     * (nothing), not remapped Vol/Note/Screen or pushed stick directions. */
+    if (hooks_update_owner())
         return;
 
     rm_u32 sys = g_want_system ? system_buttons() : 0;
@@ -181,6 +223,8 @@ static int hook_read_neg(SceCtrlData *pad, int count)
 static void remap_latch(SceCtrlLatch *l, int consume)
 {
     if (!is_user_ptr(l, sizeof(*l)))
+        return;
+    if (hooks_update_owner())
         return;
 
     SceCtrlData k;
@@ -259,6 +303,9 @@ int hooks_install(const RmTable *table)
         if (table->src[i] & RM_SYSTEM_BUTTONS)
             g_want_system = 1;
     g_want_stick = table->stick_sources || table->stick_targets;
+    g_mask_base = sceCtrlGetButtonMask(PSP_CTRL_CROSS);
+    g_mask_mode = g_mask_base;
+    g_system_owns = 0;
 
     int n = 0;
     /* Resolve every original before any syscall is redirected. */
